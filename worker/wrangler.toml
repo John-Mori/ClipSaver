@@ -13,6 +13,8 @@ run_worker_first = ["/api/*"]
 [vars]
 # TikTokの直接経路が本番で弾かれた時だけ外部の公開API(tikdownloader)を使う。外すなら "" にする。
 PUBLIC_API_FALLBACK = "tikdownloader"
+# Xの公式埋め込みAPIで中身が出ない投稿(年齢制限など)だけ、公開API(api.fxtwitter.com)を使う。外すなら "" にする。
+X_FALLBACK = "fxtwitter"
 
 [[ratelimits]]
 name = "RESOLVE_LIMITER"

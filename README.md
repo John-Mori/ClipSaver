@@ -55,6 +55,15 @@ TikTokがCloudflareの接続元を遮断した場合、`TIKTOK_BLOCKED`を返し
 
 保存用レスポンスを返します。Worker版はTikTokページを再解決してから許可済みCDNへ接続します。ローカル版は直前の`resolve`結果を15分だけメモリに保持します。
 
+### X(旧Twitter)の投稿(2026-11-27 追加・Worker版のみ)
+
+`url`へ`https://x.com/<user>/status/<数字>`(twitter.com・mobile・fxtwitter/vxtwitter系も可)を渡すと、`source:"x"`で返します。
+
+- 取得経路: X公式の埋め込み用API`cdn.syndication.twimg.com/tweet-result`→中身が出ない投稿だけ`api.fxtwitter.com`(`X_FALLBACK="fxtwitter"`の時)。
+- `files.play`=1本目の動画の最高画質、`files.videos[]`=全画質(`label`/`group`/`best`)、`files.photos[]`=画像の原寸。
+- 保存リンクは全部`kind=x`の署名つき(30分)。取得先は`video.twimg.com`・`pbs.twimg.com`だけ。
+- 音声だけ(MP3)はWorkerで変換できないため未対応。
+
 ## 検査
 
 ```powershell

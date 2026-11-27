@@ -109,3 +109,21 @@ GitHubへのpush、GitHub repo作成、Cloudflareへのデプロイは行って�
 
 - 経路AはTikTok側の判定しだいで、動画によって通ったり通らなかったりする。
 - 経路Dは外部サイトに頼っている。止まる・仕様が変わる・規約が変わる可能性がある。外すなら `worker/wrangler.toml` の `PUBLIC_API_FALLBACK` を空にして配備する(その場合、Aで弾かれた動画は取れない)。
+
+## X対応(2026-11-27 追記・未公開)
+
+Chamiの依頼(ssstwitterの取得の仕組みを入れる)で、Xの投稿の動画・GIF・画像を保存できるようにした。
+
+### 手元での結果(本物のXへ接続、署名鍵はダミー)
+- `wrangler dev`はこのPCのworkerdが起動時に落ちる(`std::terminate`)ため、同じWorkerをesbuildで束ねてNodeから直接呼んだ。
+- Eminem 943590594491772928: X-syndication、3画質。1280x720 h264+aac 32.4秒 3,881,009バイトを保存。
+- elonmusk 1585341984679469056(twitter.com・?s=20付き): X-syndication、4画質。1920x1080 h264+aac 9.3秒を保存。
+- 署名を1字いじる→400。Range `bytes=0-99`→206。`x.com/home`→INVALID_URL。
+- 画像2枚・GIF・m3u8除外・墓石→fxtwitterへ落ちる、はダミー応答で確認。実物の画像投稿・GIF投稿は未確認。
+- UI検査30件PASS(X用3件を追加)。
+
+### 残る危うさ
+- 埋め込み用APIは公開仕様ではなく、Xの都合で変わりうる。Cloudflareの出口から通るかは公開後にしか分からない。
+- 予備のfxtwitterは外部の無料サービス。
+- 年齢制限の投稿は両方とも出せないことがある。
+

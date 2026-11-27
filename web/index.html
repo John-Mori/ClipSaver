@@ -6,7 +6,7 @@
   <meta name="site-type" content="list-tool">
   <meta name="api-base" content="/api">
   <meta name="theme-color" content="#f7f5f0">
-  <title>ClipSaver - TikTok動画を保存</title>
+  <title>ClipSaver - TikTok・Xの動画を保存</title>
   <style>
     :root {
       --page: #f7f5f0;
@@ -87,7 +87,7 @@
 
     h1 {
       margin: 0;
-      font-size: clamp(20px, calc((100vw - 48px) / 11.6), 68px);
+      font-size: clamp(18px, calc((100vw - 48px) / 13.2), 62px);
       line-height: 1.1;
       letter-spacing: -.055em;
       white-space: nowrap;
@@ -274,6 +274,21 @@
       background: var(--accent);
     }
 
+    .more-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .more-row .save-link {
+      min-height: 40px;
+      padding: 8px 12px;
+      border-color: var(--line);
+      background: var(--surface);
+      font-size: 13px;
+    }
+
     .share-button {
       padding: 10px 18px;
       border: 1px solid var(--accent);
@@ -347,15 +362,15 @@
     <div class="brand"><span class="brand-mark" aria-hidden="true"></span>ClipSaver</div>
 
     <header class="hero">
-      <h1>TikTokの動画を、手元へ。</h1>
-      <p class="lead">動画URLを貼るだけで、取得できた保存形式を表示する。短縮URLにも対応。</p>
+      <h1>TikTok・Xの動画を、手元へ。</h1>
+      <p class="lead">TikTokかXの投稿URLを貼るだけで、取得できた保存形式を表示する。Xは画質を選べて、GIFと画像も保存できる。</p>
     </header>
 
     <section class="panel" aria-labelledby="url-label">
       <form id="resolve-form" novalidate>
-        <label class="url-label" id="url-label" for="video-url">TikTok動画のURL</label>
+        <label class="url-label" id="url-label" for="video-url">TikTok・Xの投稿URL</label>
         <div class="input-row">
-          <input class="url-input" id="video-url" name="url" type="url" size="1" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" placeholder="https://www.tiktok.com/@user/video/..." required>
+          <input class="url-input" id="video-url" name="url" type="url" size="1" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" placeholder="https://x.com/... または https://www.tiktok.com/..." required>
           <button class="paste-button" id="paste-button" type="button">貼り付け</button>
           <button class="primary-button" id="resolve-button" type="submit">取得</button>
         </div>
@@ -371,6 +386,7 @@
           <h2 class="author" id="author"></h2>
           <p class="description" id="description"></p>
           <div class="download-row" id="download-row"></div>
+          <div class="more-row" id="more-row"></div>
           <p class="ios-note" id="ios-note" hidden></p>
         </div>
       </div>
@@ -393,6 +409,7 @@
       const author = document.getElementById('author');
       const description = document.getElementById('description');
       const downloadRow = document.getElementById('download-row');
+      const moreRow = document.getElementById('more-row');
       const iosNote = document.getElementById('ios-note');
       const isIOS = /iP(?:hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
       const canShareFiles = (() => {
@@ -411,15 +428,17 @@
       let prepareToken = 0;
 
       const errorMessages = {
-        INVALID_URL: 'TikTokの動画URLではない。URLを確認してくれ。',
+        INVALID_URL: 'TikTokかXの投稿URLではない。URLを確認してくれ。',
+        X_RESTRICTED: 'Xが中身を出さない投稿だった(年齢制限・削除・鍵アカウントなど)。',
+        X_BLOCKED: 'X側にアクセスを止められた。少し時間を空けて、もう一度試してくれ。',
         PRIVATE_VIDEO: '非公開か、ログインが必要な動画で取得できない。',
         PHOTO_POST_NO_VIDEO: '写真投稿のため、保存できる動画が無い。',
         TIKTOK_BLOCKED: 'TikTok側にアクセスを止められた。少し時間を空けて、もう一度試してくれ。',
         NOT_FOUND: '動画が見つからない。削除済みか、URLが変わった可能性がある。',
         PARSE_FAILED: '動画情報を読み取れなかった。TikTok側の形式が変わった可能性がある。',
-        NO_MEDIA: '保存できる動画や音声が見つからなかった。',
+        NO_MEDIA: '保存できる動画・画像・音声が見つからなかった。',
         RATE_LIMITED: '1分あたりの回数上限に達した。少し待ってから試してくれ。',
-        UPSTREAM_FAILED: 'TikTokから情報を取得できなかった。時間を空けて試してくれ。',
+        UPSTREAM_FAILED: '投稿の情報を取得できなかった。時間を空けて試してくれ。',
         FILE_EXPIRED: '保存URLの期限が切れた。もう一度「取得」からやり直してくれ。'
       };
 
@@ -442,6 +461,7 @@
         result.hidden = true;
         coverWrap.replaceChildren();
         downloadRow.replaceChildren();
+        moreRow.replaceChildren();
         author.textContent = '';
         description.textContent = '';
         iosNote.hidden = true;
@@ -458,7 +478,7 @@
         return match ? match[1] : fallback;
       }
 
-      function addShareSave(url, id) {
+      function addShareSave(url, id, linkLabel = '動画を保存(ロゴなし)') {
         const token = prepareToken;
         const button = document.createElement('button');
         button.type = 'button';
@@ -489,7 +509,7 @@
           .catch((error) => {
             if (token !== prepareToken) return;
             button.remove();
-            addDownload('動画を保存(ロゴなし)', url, true);
+            addDownload(linkLabel, url, true);
             showNote('link');
             setStatus(error?.code ? errorMessages[error.code] || errorMessages.UPSTREAM_FAILED : '共有メニューで渡せなかったので、保存リンクに切り替えた。', Boolean(error?.code));
           });
@@ -501,7 +521,7 @@
           } catch (error) {
             if (error?.name === 'AbortError') return;
             setStatus('共有メニューを開けなかった。もう一度押すか、下の保存リンクを使ってくれ。', true);
-            if (!downloadRow.querySelector('.save-link[data-kind="play"]')) addDownload('動画を保存(ロゴなし)', url, true);
+            if (!downloadRow.querySelector('.save-link[data-kind="play"]')) addDownload(linkLabel, url, true);
           }
         });
       }
@@ -520,6 +540,10 @@
         image.className = 'cover';
         image.src = url;
         image.alt = label ? `${label}の動画サムネイル` : '動画サムネイル';
+        // Xの横長サムネは切らずに全体を見せる
+        image.addEventListener('load', () => {
+          if (image.naturalWidth > image.naturalHeight) image.style.objectFit = 'contain';
+        });
         image.addEventListener('error', () => {
           const fallback = document.createElement('div');
           fallback.className = 'cover-fallback';
@@ -529,7 +553,7 @@
         coverWrap.append(image);
       }
 
-      function addDownload(label, url, prepend = false) {
+      function addDownload(label, url, prepend = false, row = downloadRow) {
         if (!url) return;
         const link = document.createElement('a');
         link.className = 'save-link';
@@ -541,8 +565,8 @@
         link.addEventListener('click', () => {
           if (isIOS && link.dataset.kind === 'play') showNote('link');
         });
-        if (prepend) downloadRow.prepend(link);
-        else downloadRow.append(link);
+        if (prepend) row.prepend(link);
+        else row.append(link);
       }
 
       function renderResult(data) {
@@ -553,10 +577,19 @@
         author.textContent = authorLabel;
         description.textContent = item.desc || '説明文は無い。';
         downloadRow.replaceChildren();
-        if (files.play && canShareFiles) addShareSave(files.play, item.id);
-        else addDownload('動画を保存(ロゴなし)', files.play, true);
+        moreRow.replaceChildren();
+        const isX = data.source === 'x';
+        const playLabel = isX ? '動画を保存(最高画質)' : '動画を保存(ロゴなし)';
+        if (files.play && canShareFiles) addShareSave(files.play, item.id, playLabel);
+        else addDownload(playLabel, files.play, true);
         addDownload('音声を保存', files.music);
-        if (!downloadRow.children.length) {
+        // X: 1本目の最高画質は上のボタン。ほかの画質・2本目以降・画像は下の段に並べる
+        for (const video of files.videos || []) {
+          if (video.url === files.play) continue;
+          addDownload(video.label, video.url, false, moreRow);
+        }
+        for (const photo of files.photos || []) addDownload(photo.label, photo.url, false, photo === files.photos[0] && !files.play ? downloadRow : moreRow);
+        if (!downloadRow.children.length && !moreRow.children.length) {
           throw Object.assign(new Error('No downloadable media'), { code: 'NO_MEDIA' });
         }
         result.hidden = false;
@@ -589,14 +622,14 @@
         resetResult();
 
         if (!url) {
-          setStatus('TikTok動画のURLを貼ってくれ。', true);
+          setStatus('TikTokかXの投稿URLを貼ってくれ。', true);
           input.focus();
           return;
         }
 
         resolveButton.disabled = true;
         resolveButton.textContent = '取得中';
-        setStatus('TikTokから動画情報を取得している。');
+        setStatus('投稿の情報を取得している。');
 
         try {
           const response = await fetch(endpoint('/resolve'), {

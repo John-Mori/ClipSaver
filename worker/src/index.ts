@@ -7,10 +7,12 @@ import {
   type MediaKind,
   type ParsedItem
 } from './parser';
+import { isXHost, isXMediaHost, resolveX, xStatusIdFromUrl } from './x';
 
 interface Env {
   ASSETS: Fetcher;
   PUBLIC_API_FALLBACK?: string;
+  X_FALLBACK?: string;
   FILE_SIGNING_KEY?: string;
   RESOLVE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
@@ -84,6 +86,26 @@ function validateTikTokUrl(value: unknown): URL {
     throw new TikTokParseError('INVALID_URL', 'TikTokのHTTPS URLだけを受け付ける');
   }
   return url;
+}
+
+// TikTokとXの両方を受け付ける入口。Xは投稿ID(/status/<数字>)が読めるURLだけ。
+function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind: 'x'; url: URL; id: string } {
+  if (typeof value === 'string' && value.length <= 2048) {
+    let url: URL | null = null;
+    try {
+      url = new URL(value.trim());
+    } catch {
+      url = null;
+    }
+    if (url && isXHost(url.hostname)) {
+      const id = xStatusIdFromUrl(url);
+      if (url.protocol !== 'https:' || url.username || url.password || !id) {
+        throw new TikTokParseError('INVALID_URL', 'Xは投稿のURL(…/status/数字)を貼る');
+      }
+      return { kind: 'x', url, id };
+    }
+  }
+  return { kind: 'tiktok', url: validateTikTokUrl(value) };
 }
 
 function randomHeaderValue(length: number): string {
@@ -423,6 +445,7 @@ function safeName(value: string): string {
 
 function isAllowedCdnHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (isXMediaHost(host)) return true;
   if (CDN_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
   return /^(?:v\d+|v\d+-webapp|api\d*-normal)[a-z0-9.-]*\.tiktok\.com$/.test(host);
 }
@@ -435,7 +458,7 @@ async function fetchAllowedMedia(rawUrl: string, request: Request): Promise<Resp
     }
     const headers: Record<string, string> = {
       'User-Agent': TIKTOK_USER_AGENT,
-      'Referer': 'https://www.tiktok.com/'
+      'Referer': isXMediaHost(current.hostname) ? 'https://x.com/' : 'https://www.tiktok.com/'
     };
     const range = request.headers.get('Range');
     headers.Range = range || 'bytes=0-';
@@ -540,7 +563,9 @@ async function handleResolve(request: Request, env: Env): Promise<Response> {
     return apiError('INVALID_URL', 'JSON本文を読めない', 400);
   }
 
-  const input = validateTikTokUrl(body?.url);
+  const target = validateInputUrl(body?.url);
+  if (target.kind === 'x') return await handleResolveX(target.id, env);
+  const input = target.url;
   const { item, finalUrl, strategy } = await resolveUrl(input, env);
   await putCachedItem(request, item);
   return json({
@@ -557,10 +582,67 @@ async function handleResolve(request: Request, env: Env): Promise<Response> {
   });
 }
 
+function xVariantLabel(width: number, height: number, bitrate: number): string {
+  if (width && height) return `${width}x${height}`;
+  return bitrate ? `${Math.round(bitrate / 1000)}kbps` : '標準';
+}
+
+async function signedXLink(env: Env, id: string, mediaUrl: string, stem: string, expires: number): Promise<string> {
+  const u = base64Url(new TextEncoder().encode(mediaUrl));
+  const a = base64Url(new TextEncoder().encode(stem));
+  const sig = await signPayload(env.FILE_SIGNING_KEY as string, `${id}|x|${u}|${a}|${expires}`);
+  return `/api/file?${new URLSearchParams({ id, kind: 'x', u, a, exp: String(expires), sig }).toString()}`;
+}
+
+// X: 動画・GIFは一番高い画質を「play」に、残りの画質と画像は一覧で返す。保存リンクは全部署名つき(Xを開放中継にしない)。
+async function handleResolveX(id: string, env: Env): Promise<Response> {
+  if (!env.FILE_SIGNING_KEY) throw new TikTokParseError('UPSTREAM_FAILED', '保存リンクの署名鍵が無い');
+  const { item, strategy } = await resolveX(id, env.X_FALLBACK);
+  const expires = Math.floor(Date.now() / 1000) + SIGNED_LINK_TTL_SECONDS;
+  const screen = item.author.uniqueId || item.author.name || 'x';
+  const movies = item.media.filter((m) => m.type !== 'photo');
+  const many = movies.length > 1;
+  const videos: Array<{ label: string; url: string; group: number; best: boolean }> = [];
+  for (const [index, media] of movies.entries()) {
+    for (const [rank, v] of media.variants.entries()) {
+      const size = xVariantLabel(v.width, v.height, v.bitrate);
+      const head = media.type === 'gif' ? 'GIF' : '動画';
+      const label = `${head}${many ? index + 1 : ''} ${size}`;
+      const stem = `${screen}_${many ? `${index + 1}_` : ''}${size}`;
+      videos.push({ label, url: await signedXLink(env, item.id, v.url, stem, expires), group: index + 1, best: rank === 0 });
+    }
+  }
+  const photos: Array<{ label: string; url: string }> = [];
+  const pics = item.media.filter((m) => m.type === 'photo');
+  for (const [index, media] of pics.entries()) {
+    photos.push({ label: `画像${pics.length > 1 ? index + 1 : ''}を保存`, url: await signedXLink(env, item.id, media.photo, `${screen}_img${index + 1}`, expires) });
+  }
+  const first = videos.find((v) => v.best);
+  return json({
+    ok: true,
+    strategy,
+    source: 'x',
+    item: {
+      id: item.id,
+      author: item.author,
+      desc: item.desc,
+      cover: item.cover,
+      sourceUrl: `https://x.com/${item.author.uniqueId || 'i'}/status/${item.id}`
+    },
+    files: {
+      ...(first ? { play: first.url } : {}),
+      videos,
+      photos
+    }
+  });
+}
+
 async function handleFile(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const id = url.searchParams.get('id') || '';
-  const kind = (url.searchParams.get('kind') || '') as MediaKind;
+  const rawKind = url.searchParams.get('kind') || '';
+  if (rawKind === 'x') return await handleFileX(request, url, env);
+  const kind = rawKind as MediaKind;
   if (!/^\d{10,21}$/.test(id) || !MEDIA_KINDS.has(kind)) {
     return apiError('INVALID_URL', 'idまたはkindが不正', 400);
   }
@@ -608,6 +690,36 @@ async function handleFile(request: Request, env: Env): Promise<Response> {
   return new Response(upstream.body, { status: clientRange ? upstream.status : 200, headers });
 }
 
+async function handleFileX(request: Request, url: URL, env: Env): Promise<Response> {
+  const id = url.searchParams.get('id') || '';
+  if (!/^\d{5,21}$/.test(id)) return apiError('INVALID_URL', 'idが不正', 400);
+  const signed = await signedFileTarget(url, env, id, 'x' as MediaKind);
+  if (!signed) return apiError('INVALID_URL', '保存URLの署名が無い', 400);
+  const upstream = await fetchAllowedMedia(signed.mediaUrl, request);
+  if (!upstream.ok && upstream.status !== 206) {
+    return apiError('UPSTREAM_FAILED', `CDN取得失敗(status=${upstream.status})`, 502);
+  }
+  const contentType = upstream.headers.get('Content-Type') || 'video/mp4';
+  const extension = contentType.includes('png') ? 'png'
+    : contentType.includes('webp') ? 'webp'
+      : contentType.startsWith('image/') ? 'jpg'
+        : 'mp4';
+  const headers = new Headers(corsHeaders);
+  headers.set('Content-Type', contentType);
+  headers.set('Content-Disposition', `attachment; filename="${safeName(signed.author)}_${id}.${extension}"`);
+  headers.set('Cache-Control', 'private, no-store');
+  const clientRange = request.headers.get('Range');
+  for (const name of ['Content-Length', 'Accept-Ranges', 'ETag']) {
+    const value = upstream.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  if (clientRange) {
+    const contentRange = upstream.headers.get('Content-Range');
+    if (contentRange) headers.set('Content-Range', contentRange);
+  }
+  return new Response(upstream.body, { status: clientRange ? upstream.status : 200, headers });
+}
+
 async function handleApi(request: Request, env: Env): Promise<Response> {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
   const url = new URL(request.url);
@@ -629,6 +741,8 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
         : error.code === 'NOT_FOUND' ? 404
           : error.code === 'PRIVATE_VIDEO' ? 403
             : error.code === 'FILE_EXPIRED' ? 410
+            : error.code === 'X_RESTRICTED' ? 403
+            : error.code === 'NO_MEDIA' ? 404
             : 502;
       return apiError(error.code, error.message, status);
     }

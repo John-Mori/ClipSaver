@@ -139,7 +139,7 @@ for (const width of [320, 375, 390, 430, 820, 1280]) {
       const rect = range.getBoundingClientRect();
       return { text: h1.textContent, lines: lines.size, right: rect.right, vw: document.documentElement.clientWidth, fontSize: parseFloat(getComputedStyle(h1).fontSize) };
     });
-    expect(box.text).toBe('TikTokの動画を、手元へ。');
+    expect(box.text).toBe('TikTok・Xの動画を、手元へ。');
     expect(box.lines).toBe(1);
     expect(box.right).toBeLessThanOrEqual(box.vw - 12);
     console.log(`h1 width=${width} fontSize=${box.fontSize} right=${Math.round(box.right)}`);
@@ -157,3 +157,70 @@ for (const width of [320, 390, 1280]) {
     expect(resolveBox.x + resolveBox.width).toBeLessThanOrEqual(width);
   });
 }
+
+const xMock = {
+  ok: true,
+  strategy: 'X-syndication',
+  source: 'x',
+  item: {
+    id: '943590594491772928',
+    author: { name: 'Marshall Mathers', uniqueId: 'Eminem' },
+    desc: 'test',
+    cover: mockResult.item.cover,
+    sourceUrl: 'https://x.com/Eminem/status/943590594491772928'
+  },
+  files: {
+    play: '/api/file?id=943590594491772928&kind=x&u=a1',
+    videos: [
+      { label: '動画 1280x720', url: '/api/file?id=943590594491772928&kind=x&u=a1', group: 1, best: true },
+      { label: '動画 640x360', url: '/api/file?id=943590594491772928&kind=x&u=a2', group: 1, best: false },
+      { label: '動画 320x180', url: '/api/file?id=943590594491772928&kind=x&u=a3', group: 1, best: false }
+    ],
+    photos: [{ label: '画像を保存', url: '/api/file?id=943590594491772928&kind=x&u=p1' }]
+  }
+};
+
+for (const size of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
+  test(`Xの投稿は最高画質+ほかの画質+画像を並べる(幅${size.width}px)`, async ({ page }) => {
+    test.skip(liveRun, 'ローカルだけ');
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.setViewportSize(size);
+    await page.route('**/api/resolve', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(xMock)
+    }));
+    await page.goto('/');
+    await page.locator('#video-url').fill('https://x.com/Eminem/status/943590594491772928');
+    await page.locator('#resolve-button').click();
+    await expect(page.locator('#result')).toBeVisible();
+    await expect(page.getByRole('link', { name: '動画を保存(最高画質)' })).toHaveCount(1);
+    await expect(page.locator('#more-row .save-link')).toHaveCount(3);
+    await expect(page.getByRole('link', { name: '動画 640x360' })).toHaveCount(1);
+    await expect(page.getByRole('link', { name: '画像を保存' })).toHaveCount(1);
+    await expect(page.getByRole('link', { name: '動画 1280x720' })).toHaveCount(0);
+    const layout = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    expect(layout.sw).toBeLessThanOrEqual(layout.cw);
+    expect(errors).toEqual([]);
+    if (size.width === 390) {
+      await page.locator('#more-row').scrollIntoViewIfNeeded();
+      await page.screenshot({ path: resolve(process.cwd(), '_shots', 'x-390.png'), fullPage: false });
+    }
+  });
+}
+
+test('Xの画像だけの投稿は画像保存を主ボタンに置く', async ({ page }) => {
+  test.skip(liveRun, 'ローカルだけ');
+  await page.route('**/api/resolve', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json; charset=utf-8',
+    body: JSON.stringify({ ...xMock, files: { videos: [], photos: [{ label: '画像1を保存', url: '/api/file?x=1' }, { label: '画像2を保存', url: '/api/file?x=2' }] } })
+  }));
+  await page.goto('/');
+  await page.locator('#video-url').fill('https://x.com/Eminem/status/943590594491772928');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#download-row .save-link')).toHaveCount(1);
+  await expect(page.locator('#more-row .save-link')).toHaveCount(1);
+  await expect(page.locator('#status')).toContainText('取得した');
+});
