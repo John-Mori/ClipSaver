@@ -608,7 +608,9 @@ async function handleResolveX(id: string, env: Env): Promise<Response> {
       const size = xVariantLabel(v.width, v.height, v.bitrate);
       const head = media.type === 'gif' ? 'GIF' : '動画';
       const label = `${head}${many ? index + 1 : ''} ${size}`;
-      const stem = `${screen}_${many ? `${index + 1}_` : ''}${size}`;
+      // 保存名はヘッダに載るので英数字だけにする(大きさが無いGIFの「標準」は gif/video に置き換える)。
+      const stemSize = /^[\x20-\x7e]+$/.test(size) ? size : media.type === 'gif' ? 'gif' : 'video';
+      const stem = `${screen}_${many ? `${index + 1}_` : ''}${stemSize}`;
       videos.push({ label, url: await signedXLink(env, item.id, v.url, stem, expires), group: index + 1, best: rank === 0 });
     }
   }
