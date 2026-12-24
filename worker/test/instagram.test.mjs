@@ -70,6 +70,8 @@ test('共有リンクはInstagramの中だけ転送を追う', async () => {
   const share = new URL('https://www.instagram.com/share/reel/BAKO-f_Mje/');
   const to = (location) => (url) => url.includes('/share/') ? new Response(null, { status: 302, headers: { Location: location } }) : new Response('ok');
   assert.equal(await withFetch(to('/reel/Chunk8-jurw/?igsh=1'), () => resolveInstagramShare(share)), 'Chunk8-jurw');
+  assert.equal(await withFetch(to('https://www.instagram.com/accounts/login/?next=%2Freel%2FChunk8-jurw%2F'), () => resolveInstagramShare(share)), 'Chunk8-jurw');
+  await assert.rejects(withFetch(to('https://www.instagram.com/accounts/login/?next=https%3A%2F%2Fevil.example%2Freel%2FChunk8-jurw%2F'), () => resolveInstagramShare(share)), { code: 'IG_BLOCKED' });
   await assert.rejects(withFetch(to('https://evil.example/reel/Chunk8-jurw/'), () => resolveInstagramShare(share)), { code: 'UPSTREAM_FAILED' });
   await assert.rejects(withFetch(to('https://www.instagram.com/accounts/login/'), () => resolveInstagramShare(share)), { code: 'IG_BLOCKED' });
 });

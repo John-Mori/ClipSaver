@@ -137,11 +137,24 @@ function logIg(strategy: string, status: number, ok: boolean, count: number): vo
   console.log(JSON.stringify({ event: 'clipsaver-strategy', strategy, status, ok, media: count }));
 }
 
-async function fetchInstagramPage(input: URL): Promise<{ response: Response; finalUrl: URL }> {
+// 転送先が投稿ならその符号。ログイン画面へ送られた時は、戻り先(next)に入っている投稿を見る。
+export function instagramCodeFromRedirect(url: URL): string {
+  if (!isInstagramHost(url.hostname)) return '';
+  const next = url.pathname.startsWith('/accounts/login') ? url.searchParams.get('next') : '';
+  if (!next) return instagramCodeFromUrl(url);
+  try {
+    const target = new URL(next, url);
+    return isInstagramHost(target.hostname) ? instagramCodeFromUrl(target) : '';
+  } catch {
+    return '';
+  }
+}
+
+async function fetchInstagramPage(input: URL, headers = PAGE_HEADERS, stopAtPost = false): Promise<{ response: Response; code: string }> {
   let current = input;
   for (let hop = 0; hop < 6; hop += 1) {
-    const response = await fetch(current.toString(), { redirect: 'manual', headers: PAGE_HEADERS });
-    if (response.status < 300 || response.status >= 400) return { response, finalUrl: current };
+    const response = await fetch(current.toString(), { redirect: 'manual', headers });
+    if (response.status < 300 || response.status >= 400) return { response, code: '' };
     await response.body?.cancel();
     const location = response.headers.get('Location');
     if (!location) throw new TikTokParseError('UPSTREAM_FAILED', 'Instagramの転送先が空');
@@ -149,6 +162,8 @@ async function fetchInstagramPage(input: URL): Promise<{ response: Response; fin
     if (next.protocol !== 'https:' || !isInstagramHost(next.hostname)) {
       throw new TikTokParseError('UPSTREAM_FAILED', 'Instagram外の転送先を拒否した');
     }
+    const code = stopAtPost ? instagramCodeFromRedirect(next) : '';
+    if (code) return { response, code };
     if (next.pathname.startsWith('/accounts/login') || next.pathname.startsWith('/challenge')) {
       throw new TikTokParseError('IG_BLOCKED', 'Instagramがログイン画面へ転送した');
     }
@@ -157,14 +172,11 @@ async function fetchInstagramPage(input: URL): Promise<{ response: Response; fin
   throw new TikTokParseError('UPSTREAM_FAILED', 'Instagramの転送回数が多すぎる');
 }
 
-// アプリの共有リンクを、投稿の符号に直す。
+// アプリの共有リンクを、投稿の符号に直す。投稿のページまでは開かず、転送先のURLから読む。
 export async function resolveInstagramShare(input: URL): Promise<string> {
-  const { response, finalUrl } = await fetchInstagramPage(input);
-  const direct = instagramCodeFromUrl(finalUrl);
-  if (direct) {
-    await response.body?.cancel();
-    return direct;
-  }
+  // ブラウザを名乗ると転送ではなくページが返る。短い名乗りだと投稿のURLへそのまま転送される。
+  const { response, code: direct } = await fetchInstagramPage(input, { 'User-Agent': 'Mozilla/5.0' }, true);
+  if (direct) return direct;
   if (response.status === 401 || response.status === 403 || response.status === 429) {
     await response.body?.cancel();
     throw new TikTokParseError('IG_BLOCKED', `Instagramが取得を拒否した(status=${response.status})`);
