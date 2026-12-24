@@ -180,7 +180,14 @@ async function bootstrapTikTokCookies(headers: Record<string, string>): Promise<
   return cookieJar;
 }
 
-async function fetchTikTokPage(input: URL): Promise<{ html: string; finalUrl: URL; status: number }> {
+// TikTokのCDNは、動画ページが訪問者へ配る一時Cookieが無いと403を返す。値はCookieヘッダへ載せるので形を確かめる。
+const MEDIA_TOKEN_COOKIE = 'tt_chain_token';
+
+function validMediaToken(value: string | undefined): string {
+  return value && /^[A-Za-z0-9+/=_%.-]{1,256}$/.test(value) ? value : '';
+}
+
+async function fetchTikTokPage(input: URL): Promise<{ html: string; finalUrl: URL; status: number; mediaToken: string }> {
   let current = input;
   const headers = browserHeaders();
   const cookieJar = await bootstrapTikTokCookies(headers);
@@ -208,7 +215,7 @@ async function fetchTikTokPage(input: URL): Promise<{ html: string; finalUrl: UR
     }
 
     const html = await response.text();
-    return { html, finalUrl: current, status: response.status };
+    return { html, finalUrl: current, status: response.status, mediaToken: validMediaToken(cookieJar.get(MEDIA_TOKEN_COOKIE)) };
   }
   throw new TikTokParseError('UPSTREAM_FAILED', '短縮URLの転送回数が多すぎる');
 }
@@ -327,7 +334,8 @@ async function resolveUrl(input: URL, env: Env): Promise<{ item: ParsedItem; fin
   if (page.status >= 200 && page.status < 300) {
     try {
       const item = parseTikTokHtml(page.html);
-      const reachable = item.media.play ? await mediaIsReachable(item.media.play) : false;
+      if (page.mediaToken) item.mediaToken = page.mediaToken;
+      const reachable = item.media.play ? await mediaIsReachable(item.media.play, item.mediaToken) : false;
       logStrategy('A-page', page.status, page.html, reachable);
       if (reachable) return { item, finalUrl: page.finalUrl, strategy: 'A-page' };
     } catch (error) {
@@ -428,25 +436,28 @@ async function fileLinks(item: ParsedItem, env: Env): Promise<Partial<Record<Med
       params.set('u', u);
       params.set('a', a);
       params.set('exp', String(expires));
-      params.set('sig', await signPayload(env.FILE_SIGNING_KEY, `${item.id}|${kind}|${u}|${a}|${expires}`));
+      const c = item.mediaToken ? base64Url(new TextEncoder().encode(item.mediaToken)) : '';
+      if (c) params.set('c', c);
+      params.set('sig', await signPayload(env.FILE_SIGNING_KEY, `${item.id}|${kind}|${u}|${a}|${expires}${c ? `|${c}` : ''}`));
     }
     files[kind] = `/api/file?${params.toString()}`;
   }
   return files;
 }
 
-async function signedFileTarget(url: URL, env: Env, id: string, kind: MediaKind | 'x' | 'ig'): Promise<{ mediaUrl: string; author: string } | null> {
+async function signedFileTarget(url: URL, env: Env, id: string, kind: MediaKind | 'x' | 'ig'): Promise<{ mediaUrl: string; author: string; mediaToken: string } | null> {
   const u = url.searchParams.get('u');
   const a = url.searchParams.get('a') ?? '';
   const exp = url.searchParams.get('exp');
+  const c = url.searchParams.get('c') ?? '';
   const sig = url.searchParams.get('sig');
   if (!env.FILE_SIGNING_KEY || !u || !exp || !sig) return null;
   if (!/^\d+$/.test(exp) || Number(exp) < Math.floor(Date.now() / 1000)) {
     throw new TikTokParseError('FILE_EXPIRED', '保存URLの期限が切れた');
   }
-  const expected = await signPayload(env.FILE_SIGNING_KEY, `${id}|${kind}|${u}|${a}|${exp}`);
+  const expected = await signPayload(env.FILE_SIGNING_KEY, `${id}|${kind}|${u}|${a}|${exp}${c ? `|${c}` : ''}`);
   if (expected !== sig) throw new TikTokParseError('INVALID_URL', '保存URLの署名が合わない');
-  return { mediaUrl: fromBase64Url(u), author: fromBase64Url(a) };
+  return { mediaUrl: fromBase64Url(u), author: fromBase64Url(a), mediaToken: validMediaToken(fromBase64Url(c)) };
 }
 
 function safeName(value: string): string {
@@ -466,7 +477,12 @@ function isAllowedCdnHost(hostname: string): boolean {
   return /^(?:v\d+|v\d+-webapp|api\d*-normal)[a-z0-9.-]*\.tiktok\.com$/.test(host);
 }
 
-async function fetchAllowedMedia(rawUrl: string, request: Request): Promise<Response> {
+// 一時Cookieを渡してよい相手。配ったtiktok.com自身だけに限り、XやInstagramや別ドメインのCDNへは送らない。
+function acceptsMediaToken(hostname: string): boolean {
+  return isTikTokHost(hostname) && isAllowedCdnHost(hostname);
+}
+
+async function fetchAllowedMedia(rawUrl: string, request: Request, mediaToken = ''): Promise<Response> {
   let current = new URL(rawUrl);
   for (let hop = 0; hop < 5; hop += 1) {
     if (current.protocol !== 'https:' || !isAllowedCdnHost(current.hostname) || current.username || current.password) {
@@ -478,6 +494,7 @@ async function fetchAllowedMedia(rawUrl: string, request: Request): Promise<Resp
         : isInstagramMediaHost(current.hostname) ? 'https://www.instagram.com/'
           : 'https://www.tiktok.com/'
     };
+    if (mediaToken && acceptsMediaToken(current.hostname)) headers.Cookie = `${MEDIA_TOKEN_COOKIE}=${mediaToken}`;
     const range = request.headers.get('Range');
     headers.Range = range || 'bytes=0-';
     const response = await fetch(current.toString(), { redirect: 'manual', headers });
@@ -492,11 +509,11 @@ async function fetchAllowedMedia(rawUrl: string, request: Request): Promise<Resp
   throw new TikTokParseError('UPSTREAM_FAILED', 'CDNの転送回数が多すぎる');
 }
 
-async function mediaIsReachable(rawUrl: string): Promise<boolean> {
+async function mediaIsReachable(rawUrl: string, mediaToken = ''): Promise<boolean> {
   try {
     const response = await fetchAllowedMedia(rawUrl, new Request('https://clipsaver.invalid/probe', {
       headers: { Range: 'bytes=0-0' }
-    }));
+    }), mediaToken);
     const ok = response.ok || response.status === 206;
     console.log(JSON.stringify({ event: 'clipsaver-media-probe', status: response.status, ok }));
     await response.body?.cancel();
@@ -707,10 +724,12 @@ async function handleFile(request: Request, env: Env): Promise<Response> {
 
   let mediaUrl: string | undefined;
   let author: string;
+  let mediaToken = '';
   const signed = await signedFileTarget(url, env, id, kind);
   if (signed) {
     mediaUrl = signed.mediaUrl;
     author = signed.author;
+    mediaToken = signed.mediaToken;
   } else {
     let item = await getCachedItem(request, id);
     if (!item) {
@@ -720,10 +739,11 @@ async function handleFile(request: Request, env: Env): Promise<Response> {
     }
     mediaUrl = item.media[kind];
     author = item.author.uniqueId || item.author.name;
+    mediaToken = item.mediaToken ?? '';
   }
   if (!mediaUrl) return apiError('NO_MEDIA', '指定された形式は取得できない', 404);
 
-  const upstream = await fetchAllowedMedia(mediaUrl, request);
+  const upstream = await fetchAllowedMedia(mediaUrl, request, mediaToken);
   if (!upstream.ok && upstream.status !== 206) {
     return apiError('UPSTREAM_FAILED', `CDN取得失敗(status=${upstream.status})`, 502);
   }

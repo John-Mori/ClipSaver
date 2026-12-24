@@ -10,6 +10,7 @@ export interface ParsedItem {
   cover: string;
   media: Partial<Record<MediaKind, string>>;
   isPhotoPost: boolean;
+  mediaToken?: string;
 }
 
 export class TikTokParseError extends Error {

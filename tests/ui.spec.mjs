@@ -268,3 +268,47 @@ test('Instagramの見られない投稿は理由を出す', async ({ page }) => 
   await page.locator('#resolve-button').click();
   await expect(page.locator('#status')).toContainText('非公開');
 });
+
+test('「消す」で欄の文字だけが消え、取得結果は残る', async ({ page }) => {
+  test.skip(liveRun, '取得結果を偽物で差し替えるためローカルだけ');
+  await page.route('**/api/resolve', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json; charset=utf-8',
+    body: JSON.stringify(mockResult)
+  }));
+  await page.goto('/');
+  const input = page.locator('#video-url');
+  const clear = page.locator('#clear-button');
+  await expect(clear).toBeDisabled();
+
+  await input.fill('これはURLではない文字');
+  await expect(clear).toBeEnabled();
+  await clear.click();
+  await expect(input).toHaveValue('');
+  await expect(input).toBeFocused();
+  await expect(clear).toBeDisabled();
+
+  await input.fill(testVideoUrl);
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#result')).toBeVisible();
+  await clear.click();
+  await expect(input).toHaveValue('');
+  await expect(page.locator('#result')).toBeVisible();
+
+  // 3つのボタンが同じ段に並び、画面からはみ出さない
+  const boxes = await page.locator('.input-row button').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().toJSON()));
+  expect(boxes).toHaveLength(3);
+  expect(new Set(boxes.map((b) => Math.round(b.top))).size).toBe(1);
+  expect(Math.max(...boxes.map((b) => b.right))).toBeLessThanOrEqual(page.viewportSize().width);
+});
+
+test('「貼り付け」で入れた文字も「消す」で消せる', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => ' https://x.com/a/status/1 ' } });
+  });
+  await page.goto('/');
+  await page.locator('#paste-button').click();
+  await expect(page.locator('#video-url')).toHaveValue('https://x.com/a/status/1');
+  await page.locator('#clear-button').click();
+  await expect(page.locator('#video-url')).toHaveValue('');
+});
