@@ -8,6 +8,15 @@ import {
   type ParsedItem
 } from './parser';
 import { isXHost, isXMediaHost, resolveX, xStatusIdFromUrl } from './x';
+import {
+  IG_CODE_PATTERN,
+  instagramCodeFromUrl,
+  isInstagramHost,
+  isInstagramMediaHost,
+  isInstagramShareUrl,
+  resolveInstagram,
+  resolveInstagramShare
+} from './instagram';
 
 interface Env {
   ASSETS: Fetcher;
@@ -88,8 +97,8 @@ function validateTikTokUrl(value: unknown): URL {
   return url;
 }
 
-// TikTokとXの両方を受け付ける入口。Xは投稿ID(/status/<数字>)が読めるURLだけ。
-function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind: 'x'; url: URL; id: string } {
+// TikTok・X・Instagramを受け付ける入口。Xは投稿ID(/status/<数字>)、Instagramは投稿の符号か共有リンクが読めるURLだけ。
+function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind: 'x'; url: URL; id: string } | { kind: 'ig'; url: URL; code: string } {
   if (typeof value === 'string' && value.length <= 2048) {
     let url: URL | null = null;
     try {
@@ -103,6 +112,13 @@ function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind
         throw new TikTokParseError('INVALID_URL', 'Xは投稿のURL(…/status/数字)を貼る');
       }
       return { kind: 'x', url, id };
+    }
+    if (url && isInstagramHost(url.hostname)) {
+      const code = instagramCodeFromUrl(url);
+      if (url.protocol !== 'https:' || url.username || url.password || (!code && !isInstagramShareUrl(url))) {
+        throw new TikTokParseError('INVALID_URL', 'Instagramは投稿かリールのURL(…/p/… か …/reel/…)を貼る');
+      }
+      return { kind: 'ig', url, code };
     }
   }
   return { kind: 'tiktok', url: validateTikTokUrl(value) };
@@ -419,7 +435,7 @@ async function fileLinks(item: ParsedItem, env: Env): Promise<Partial<Record<Med
   return files;
 }
 
-async function signedFileTarget(url: URL, env: Env, id: string, kind: MediaKind): Promise<{ mediaUrl: string; author: string } | null> {
+async function signedFileTarget(url: URL, env: Env, id: string, kind: MediaKind | 'x' | 'ig'): Promise<{ mediaUrl: string; author: string } | null> {
   const u = url.searchParams.get('u');
   const a = url.searchParams.get('a') ?? '';
   const exp = url.searchParams.get('exp');
@@ -445,7 +461,7 @@ function safeName(value: string): string {
 
 function isAllowedCdnHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '');
-  if (isXMediaHost(host)) return true;
+  if (isXMediaHost(host) || isInstagramMediaHost(host)) return true;
   if (CDN_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
   return /^(?:v\d+|v\d+-webapp|api\d*-normal)[a-z0-9.-]*\.tiktok\.com$/.test(host);
 }
@@ -458,7 +474,9 @@ async function fetchAllowedMedia(rawUrl: string, request: Request): Promise<Resp
     }
     const headers: Record<string, string> = {
       'User-Agent': TIKTOK_USER_AGENT,
-      'Referer': isXMediaHost(current.hostname) ? 'https://x.com/' : 'https://www.tiktok.com/'
+      'Referer': isXMediaHost(current.hostname) ? 'https://x.com/'
+        : isInstagramMediaHost(current.hostname) ? 'https://www.instagram.com/'
+          : 'https://www.tiktok.com/'
     };
     const range = request.headers.get('Range');
     headers.Range = range || 'bytes=0-';
@@ -565,6 +583,7 @@ async function handleResolve(request: Request, env: Env): Promise<Response> {
 
   const target = validateInputUrl(body?.url);
   if (target.kind === 'x') return await handleResolveX(target.id, env);
+  if (target.kind === 'ig') return await handleResolveInstagram(target.code || await resolveInstagramShare(target.url), env);
   const input = target.url;
   const { item, finalUrl, strategy } = await resolveUrl(input, env);
   await putCachedItem(request, item);
@@ -587,11 +606,11 @@ function xVariantLabel(width: number, height: number, bitrate: number): string {
   return bitrate ? `${Math.round(bitrate / 1000)}kbps` : '標準';
 }
 
-async function signedXLink(env: Env, id: string, mediaUrl: string, stem: string, expires: number): Promise<string> {
+async function signedLink(env: Env, kind: 'x' | 'ig', id: string, mediaUrl: string, stem: string, expires: number): Promise<string> {
   const u = base64Url(new TextEncoder().encode(mediaUrl));
   const a = base64Url(new TextEncoder().encode(stem));
-  const sig = await signPayload(env.FILE_SIGNING_KEY as string, `${id}|x|${u}|${a}|${expires}`);
-  return `/api/file?${new URLSearchParams({ id, kind: 'x', u, a, exp: String(expires), sig }).toString()}`;
+  const sig = await signPayload(env.FILE_SIGNING_KEY as string, `${id}|${kind}|${u}|${a}|${expires}`);
+  return `/api/file?${new URLSearchParams({ id, kind, u, a, exp: String(expires), sig }).toString()}`;
 }
 
 // X: 動画・GIFは一番高い画質を「play」に、残りの画質と画像は一覧で返す。保存リンクは全部署名つき(Xを開放中継にしない)。
@@ -611,13 +630,13 @@ async function handleResolveX(id: string, env: Env): Promise<Response> {
       // 保存名はヘッダに載るので英数字だけにする(大きさが無いGIFの「標準」は gif/video に置き換える)。
       const stemSize = /^[\x20-\x7e]+$/.test(size) ? size : media.type === 'gif' ? 'gif' : 'video';
       const stem = `${screen}_${many ? `${index + 1}_` : ''}${stemSize}`;
-      videos.push({ label, url: await signedXLink(env, item.id, v.url, stem, expires), group: index + 1, best: rank === 0 });
+      videos.push({ label, url: await signedLink(env, 'x', item.id, v.url, stem, expires), group: index + 1, best: rank === 0 });
     }
   }
   const photos: Array<{ label: string; url: string }> = [];
   const pics = item.media.filter((m) => m.type === 'photo');
   for (const [index, media] of pics.entries()) {
-    photos.push({ label: `画像${pics.length > 1 ? index + 1 : ''}を保存`, url: await signedXLink(env, item.id, media.photo, `${screen}_img${index + 1}`, expires) });
+    photos.push({ label: `画像${pics.length > 1 ? index + 1 : ''}を保存`, url: await signedLink(env, 'x', item.id, media.photo, `${screen}_img${index + 1}`, expires) });
   }
   const first = videos.find((v) => v.best);
   return json({
@@ -639,11 +658,48 @@ async function handleResolveX(id: string, env: Env): Promise<Response> {
   });
 }
 
+// Instagram: 1本目の動画を「play」に、複数枚の投稿は動画と画像を全部並べる。保存リンクはXと同じく全部署名つき。
+async function handleResolveInstagram(code: string, env: Env): Promise<Response> {
+  if (!env.FILE_SIGNING_KEY) throw new TikTokParseError('UPSTREAM_FAILED', '保存リンクの署名鍵が無い');
+  const { item, strategy } = await resolveInstagram(code);
+  const expires = Math.floor(Date.now() / 1000) + SIGNED_LINK_TTL_SECONDS;
+  const user = item.author.uniqueId || 'instagram';
+  const movies = item.media.filter((m) => m.type === 'video');
+  const pics = item.media.filter((m) => m.type === 'photo');
+  const videos = await Promise.all(movies.map(async (media, index) => ({
+    label: `動画${movies.length > 1 ? index + 1 : ''}を保存`,
+    url: await signedLink(env, 'ig', item.id, media.url, movies.length > 1 ? `${user}_${index + 1}` : user, expires),
+    group: index + 1,
+    best: true
+  })));
+  const photos = await Promise.all(pics.map(async (media, index) => ({
+    label: `画像${pics.length > 1 ? index + 1 : ''}を保存`,
+    url: await signedLink(env, 'ig', item.id, media.url, `${user}_img${index + 1}`, expires)
+  })));
+  return json({
+    ok: true,
+    strategy,
+    source: 'instagram',
+    item: {
+      id: item.id,
+      author: item.author,
+      desc: item.desc,
+      cover: item.cover,
+      sourceUrl: `https://www.instagram.com/p/${item.id}/`
+    },
+    files: {
+      ...(videos[0] ? { play: videos[0].url } : {}),
+      videos,
+      photos
+    }
+  });
+}
+
 async function handleFile(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const id = url.searchParams.get('id') || '';
   const rawKind = url.searchParams.get('kind') || '';
-  if (rawKind === 'x') return await handleFileX(request, url, env);
+  if (rawKind === 'x' || rawKind === 'ig') return await handleSignedFile(request, url, env, rawKind);
   const kind = rawKind as MediaKind;
   if (!/^\d{10,21}$/.test(id) || !MEDIA_KINDS.has(kind)) {
     return apiError('INVALID_URL', 'idまたはkindが不正', 400);
@@ -692,10 +748,10 @@ async function handleFile(request: Request, env: Env): Promise<Response> {
   return new Response(upstream.body, { status: clientRange ? upstream.status : 200, headers });
 }
 
-async function handleFileX(request: Request, url: URL, env: Env): Promise<Response> {
+async function handleSignedFile(request: Request, url: URL, env: Env, kind: 'x' | 'ig'): Promise<Response> {
   const id = url.searchParams.get('id') || '';
-  if (!/^\d{5,21}$/.test(id)) return apiError('INVALID_URL', 'idが不正', 400);
-  const signed = await signedFileTarget(url, env, id, 'x' as MediaKind);
+  if (!(kind === 'x' ? /^\d{5,21}$/ : IG_CODE_PATTERN).test(id)) return apiError('INVALID_URL', 'idが不正', 400);
+  const signed = await signedFileTarget(url, env, id, kind);
   if (!signed) return apiError('INVALID_URL', '保存URLの署名が無い', 400);
   const upstream = await fetchAllowedMedia(signed.mediaUrl, request);
   if (!upstream.ok && upstream.status !== 206) {
@@ -744,6 +800,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
           : error.code === 'PRIVATE_VIDEO' ? 403
             : error.code === 'FILE_EXPIRED' ? 410
             : error.code === 'X_RESTRICTED' ? 403
+            : error.code === 'IG_UNAVAILABLE' ? 404
             : error.code === 'NO_MEDIA' ? 404
             : 502;
       return apiError(error.code, error.message, status);

@@ -139,7 +139,7 @@ for (const width of [320, 375, 390, 430, 820, 1280]) {
       const rect = range.getBoundingClientRect();
       return { text: h1.textContent, lines: lines.size, right: rect.right, vw: document.documentElement.clientWidth, fontSize: parseFloat(getComputedStyle(h1).fontSize) };
     });
-    expect(box.text).toBe('TikTok・Xの動画を、手元へ。');
+    expect(box.text).toBe('SNSの動画を、手元へ。');
     expect(box.lines).toBe(1);
     expect(box.right).toBeLessThanOrEqual(box.vw - 12);
     console.log(`h1 width=${width} fontSize=${box.fontSize} right=${Math.round(box.right)}`);
@@ -223,4 +223,48 @@ test('Xの画像だけの投稿は画像保存を主ボタンに置く', async (
   await expect(page.locator('#download-row .save-link')).toHaveCount(1);
   await expect(page.locator('#more-row .save-link')).toHaveCount(1);
   await expect(page.locator('#status')).toContainText('取得した');
+});
+
+const igFile = (name) => `/api/file?id=Chunk8-jurw&kind=ig&u=${name}`;
+const igMock = (videos, photos) => ({
+  ok: true,
+  strategy: 'IG-page',
+  source: 'instagram',
+  item: { ...mockResult.item, id: 'Chunk8-jurw', sourceUrl: 'https://www.instagram.com/p/Chunk8-jurw/' },
+  files: { ...(videos[0] ? { play: videos[0].url } : {}), videos, photos }
+});
+
+for (const width of [320, 390, 1280]) {
+  test(`Instagramの複数枚の投稿は動画と画像を全部並べる(幅${width}px)`, async ({ page }) => {
+    test.skip(liveRun, 'ローカルだけ');
+    await page.setViewportSize({ width, height: 844 });
+    await page.route('**/api/resolve', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(igMock(
+        [{ label: '動画1を保存', url: igFile('v1'), group: 1, best: true }, { label: '動画2を保存', url: igFile('v2'), group: 2, best: true }],
+        [{ label: '画像を保存', url: igFile('p1') }]
+      ))
+    }));
+    await page.goto('/');
+    await page.locator('#video-url').fill('https://www.instagram.com/reel/Chunk8-jurw/');
+    await page.locator('#resolve-button').click();
+    await expect(page.locator('#download-row .save-link')).toHaveText(['動画1を保存']);
+    await expect(page.locator('#more-row .save-link')).toHaveText(['動画2を保存', '画像を保存']);
+    const layout = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+    expect(layout.sw).toBeLessThanOrEqual(layout.cw);
+  });
+}
+
+test('Instagramの見られない投稿は理由を出す', async ({ page }) => {
+  test.skip(liveRun, 'ローカルだけ');
+  await page.route('**/api/resolve', (route) => route.fulfill({
+    status: 404,
+    contentType: 'application/json; charset=utf-8',
+    body: JSON.stringify({ ok: false, error: { code: 'IG_UNAVAILABLE', message: 'x' } })
+  }));
+  await page.goto('/');
+  await page.locator('#video-url').fill('https://www.instagram.com/p/AAAAAAAAAAA/');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#status')).toContainText('非公開');
 });

@@ -64,6 +64,16 @@ TikTokがCloudflareの接続元を遮断した場合、`TIKTOK_BLOCKED`を返し
 - 保存リンクは全部`kind=x`の署名つき(30分)。取得先は`video.twimg.com`・`pbs.twimg.com`だけ。
 - 音声だけ(MP3)はWorkerで変換できないため未対応。
 
+### Instagramの投稿(2026-12-24 追加・Worker版のみ)
+
+`url`へ`https://www.instagram.com/p/<符号>/`・`/reel/<符号>/`(`/reels/`・`/tv/`・前にユーザー名が付いた形・アプリの共有リンク`/share/…`も可)を渡すと、`source:"instagram"`で返します。
+
+- 取得経路: 投稿ページに埋め込まれたJSON→出ない時だけ、同じページがログイン前に使う`/api/graphql`。ログイン情報は使いません。
+- `files.videos[]`=動画(音声つきMP4)、`files.photos[]`=画像。複数枚の投稿は全部並べます。
+- 保存リンクは全部`kind=ig`の署名つき(30分)。取得先は`*.cdninstagram.com`・`*.fbcdn.net`だけ。
+- 画質はInstagramが1本にまとめて配っている版(最近のリールで720x1280)まで。1080pは映像と音声が別ファイルで、Workerでは合成できません。
+- 非公開・ログインが必要な投稿とストーリーズは未対応。見つからない投稿と非公開はInstagramの応答が同じなので、`IG_UNAVAILABLE`にまとめています。遮断された時は`IG_BLOCKED`です。
+
 ## 検査
 
 ```powershell
