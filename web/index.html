@@ -262,6 +262,25 @@
       overflow-wrap: anywhere;
     }
 
+    .description:has(+ .copy-button:not([hidden])) {
+      margin-bottom: 10px;
+    }
+
+    .copy-button {
+      display: block;
+      margin: 0 0 22px;
+      padding: 0 15px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 750;
+    }
+
+    .copy-button[hidden] {
+      display: none;
+    }
+
     .save-link {
       display: inline-flex;
       align-items: center;
@@ -391,6 +410,7 @@
           <p class="eyebrow">取得結果</p>
           <h2 class="author" id="author"></h2>
           <p class="description" id="description"></p>
+          <button class="copy-button" id="copy-button" type="button" hidden>本文をコピー</button>
           <div class="download-row" id="download-row"></div>
           <div class="more-row" id="more-row"></div>
           <p class="ios-note" id="ios-note" hidden></p>
@@ -415,6 +435,7 @@
       const coverWrap = document.getElementById('cover-wrap');
       const author = document.getElementById('author');
       const description = document.getElementById('description');
+      const copyButton = document.getElementById('copy-button');
       const downloadRow = document.getElementById('download-row');
       const moreRow = document.getElementById('more-row');
       const iosNote = document.getElementById('ios-note');
@@ -430,9 +451,13 @@
       })();
       const notes = {
         share: '「写真に保存」を押して、出てきたメニューの「ビデオを保存」を選ぶと写真ライブラリに入る。',
+        shareMany: '保存したい動画のボタンを押して、出てきたメニューの「ビデオを保存」を選ぶと写真ライブラリに入る。1本ずつ保存できる。',
         link: 'iPhoneで保存が始まらない時は、開いた動画を長押しして「ビデオを保存」を選ぶ。'
       };
       let prepareToken = 0;
+      let prepareQueue = [];
+      let bodyText = '';
+      let copyTimer = 0;
 
       const errorMessages = {
         INVALID_URL: 'TikTok・X・Instagramの投稿URLではない。URLを確認してくれ。',
@@ -475,6 +500,8 @@
         description.textContent = '';
         iosNote.hidden = true;
         prepareToken += 1;
+        prepareQueue = [];
+        setBodyText('');
       }
 
       function showNote(kind) {
@@ -487,41 +514,94 @@
         return match ? match[1] : fallback;
       }
 
-      function addShareSave(url, id, linkLabel = '動画を保存(ロゴなし)') {
+      function setBodyText(text) {
+        bodyText = text;
+        clearTimeout(copyTimer);
+        copyButton.textContent = '本文をコピー';
+        copyButton.hidden = !text.trim();
+      }
+
+      async function copyText(text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {
+          // クリップボードの許可が無いブラウザ向け
+          const area = document.createElement('textarea');
+          area.value = text;
+          area.readOnly = true;
+          area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px';
+          document.body.append(area);
+          area.select();
+          area.setSelectionRange(0, text.length);
+          let copied = false;
+          try {
+            copied = document.execCommand('copy');
+          } catch {
+            copied = false;
+          }
+          area.remove();
+          return copied;
+        }
+      }
+
+      copyButton.addEventListener('click', async () => {
+        const text = bodyText;
+        const copied = await copyText(text);
+        if (text !== bodyText) return;
+        clearTimeout(copyTimer);
+        copyButton.textContent = copied ? 'コピーした' : 'コピーできなかった';
+        copyTimer = setTimeout(() => { copyButton.textContent = '本文をコピー'; }, 2000);
+      });
+
+      // 動画が複数の時に回線とメモリを一度に使い切らないよう、読み込みは2本ずつ
+      function startPreparing() {
+        const queue = prepareQueue;
+        const worker = async () => {
+          while (queue === prepareQueue && queue.length) await queue.shift()();
+        };
+        worker();
+        worker();
+      }
+
+      // name は動画が複数ある時だけ渡す(「動画1」「動画2」…)
+      function addShareSave(url, id, linkLabel, name = '') {
         const token = prepareToken;
+        const readyLabel = name ? `${name}を保存` : '写真に保存';
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'share-button';
-        button.textContent = '写真に保存(準備中)';
+        button.textContent = name ? `${name} 準備中` : '写真に保存(準備中)';
         button.disabled = true;
-        downloadRow.prepend(button);
-        showNote('share');
+        downloadRow.append(button);
+        showNote(name ? 'shareMany' : 'share');
 
         let file = null;
+        let link = null;
         // iOSは共有メニューを押した直後にしか開かせないため、押す前に動画を読み込んでおく
-        fetch(fileUrl(url))
-          .then(async (response) => {
+        const prepare = async () => {
+          try {
+            const response = await fetch(fileUrl(url));
             if (!response.ok) {
               const data = await readJson(response);
               throw Object.assign(new Error(response.statusText), { code: data.error?.code || 'UPSTREAM_FAILED' });
             }
             const blob = await response.blob();
-            return new File([blob], fileNameFrom(response, `${id || 'clip'}.mp4`), { type: 'video/mp4' });
-          })
-          .then((prepared) => {
+            const prepared = new File([blob], fileNameFrom(response, `${id || 'clip'}.mp4`), { type: 'video/mp4' });
             if (token !== prepareToken) return;
             if (!navigator.canShare({ files: [prepared] })) throw new Error('share unsupported');
             file = prepared;
-            button.textContent = '写真に保存';
+            button.textContent = readyLabel;
             button.disabled = false;
-          })
-          .catch((error) => {
+          } catch (error) {
             if (token !== prepareToken) return;
-            button.remove();
-            addDownload(linkLabel, url, true);
-            showNote('link');
-            setStatus(error?.code ? errorMessages[error.code] || errorMessages.UPSTREAM_FAILED : '共有メニューで渡せなかったので、保存リンクに切り替えた。', Boolean(error?.code));
-          });
+            button.replaceWith(createDownload(linkLabel, url, true));
+            if (!name) showNote('link');
+            const reason = error?.code ? errorMessages[error.code] || errorMessages.UPSTREAM_FAILED : '共有メニューで渡せなかったので、保存リンクに切り替えた。';
+            setStatus(name ? `${name}: ${reason}` : reason, Boolean(error?.code));
+          }
+        };
+        prepareQueue.push(prepare);
 
         button.addEventListener('click', async () => {
           if (!file) return;
@@ -529,8 +609,11 @@
             await navigator.share({ files: [file] });
           } catch (error) {
             if (error?.name === 'AbortError') return;
-            setStatus('共有メニューを開けなかった。もう一度押すか、下の保存リンクを使ってくれ。', true);
-            if (!downloadRow.querySelector('.save-link[data-kind="play"]')) addDownload(linkLabel, url, true);
+            setStatus('共有メニューを開けなかった。もう一度押すか、隣の保存リンクを使ってくれ。', true);
+            if (!link) {
+              link = createDownload(name ? `${name}の保存リンク` : linkLabel, url, true);
+              button.after(link);
+            }
           }
         });
       }
@@ -562,20 +645,22 @@
         coverWrap.append(image);
       }
 
-      function addDownload(label, url, prepend = false, row = downloadRow) {
-        if (!url) return;
+      function createDownload(label, url, isPlay = false) {
         const link = document.createElement('a');
         link.className = 'save-link';
         link.href = fileUrl(url);
         link.textContent = label;
         link.download = '';
         link.rel = 'noopener';
-        if (prepend) link.dataset.kind = 'play';
+        if (isPlay) link.dataset.kind = 'play';
         link.addEventListener('click', () => {
-          if (isIOS && link.dataset.kind === 'play') showNote('link');
+          if (isIOS && isPlay) showNote('link');
         });
-        if (prepend) row.prepend(link);
-        else row.append(link);
+        return link;
+      }
+
+      function addDownload(label, url, row = downloadRow, isPlay = false) {
+        if (url) row.append(createDownload(label, url, isPlay));
       }
 
       function renderResult(data) {
@@ -585,25 +670,36 @@
         renderCover(item.cover, authorLabel);
         author.textContent = authorLabel;
         description.textContent = item.desc || '説明文は無い。';
+        setBodyText(item.desc || '');
         downloadRow.replaceChildren();
         moreRow.replaceChildren();
         const isX = data.source === 'x';
         const playLabel = isX ? '動画を保存(最高画質)'
           : data.source === 'instagram' ? files.videos?.[0]?.label || '動画を保存'
             : '動画を保存(ロゴなし)';
-        if (files.play && canShareFiles) addShareSave(files.play, item.id, playLabel);
-        else addDownload(playLabel, files.play, true);
+        // 投稿に動画が2本以上ある時は、1本ずつの最高画質を同じボタンで横に並べる
+        const mainVideos = (files.videos || []).filter((video) => video.best);
+        const mainUrls = new Set([files.play]);
+        if (mainVideos.length > 1) {
+          mainVideos.forEach((video, index) => {
+            const name = `${/^GIF/.test(video.label) ? 'GIF' : '動画'}${index + 1}`;
+            mainUrls.add(video.url);
+            if (canShareFiles) addShareSave(video.url, `${item.id}_${index + 1}`, `${name}を保存`, name);
+            else addDownload(`${name}を保存`, video.url, downloadRow, true);
+          });
+        } else if (files.play && canShareFiles) addShareSave(files.play, item.id, playLabel);
+        else addDownload(playLabel, files.play, downloadRow, true);
         addDownload('音声を保存', files.music);
-        // X: 1本目の最高画質は上のボタン。ほかの画質・2本目以降・画像は下の段に並べる
+        // ほかの画質と画像は下の段に並べる
         for (const video of files.videos || []) {
-          if (video.url === files.play) continue;
-          addDownload(video.label, video.url, false, moreRow);
+          if (!mainUrls.has(video.url)) addDownload(video.label, video.url, moreRow);
         }
-        for (const photo of files.photos || []) addDownload(photo.label, photo.url, false, photo === files.photos[0] && !files.play ? downloadRow : moreRow);
+        for (const photo of files.photos || []) addDownload(photo.label, photo.url, photo === files.photos[0] && !files.play ? downloadRow : moreRow);
         if (!downloadRow.children.length && !moreRow.children.length) {
           throw Object.assign(new Error('No downloadable media'), { code: 'NO_MEDIA' });
         }
         result.hidden = false;
+        startPreparing();
       }
 
       async function readJson(response) {

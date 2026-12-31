@@ -249,8 +249,8 @@ for (const width of [320, 390, 1280]) {
     await page.goto('/');
     await page.locator('#video-url').fill('https://www.instagram.com/reel/Chunk8-jurw/');
     await page.locator('#resolve-button').click();
-    await expect(page.locator('#download-row .save-link')).toHaveText(['動画1を保存']);
-    await expect(page.locator('#more-row .save-link')).toHaveText(['動画2を保存', '画像を保存']);
+    await expect(page.locator('#download-row .save-link')).toHaveText(['動画1を保存', '動画2を保存']);
+    await expect(page.locator('#more-row .save-link')).toHaveText(['画像を保存']);
     const layout = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
     expect(layout.sw).toBeLessThanOrEqual(layout.cw);
   });
@@ -311,4 +311,104 @@ test('「貼り付け」で入れた文字も「消す」で消せる', async ({
   await expect(page.locator('#video-url')).toHaveValue('https://x.com/a/status/1');
   await page.locator('#clear-button').click();
   await expect(page.locator('#video-url')).toHaveValue('');
+});
+
+const manyVideosMock = {
+  ...xMock,
+  item: { ...xMock.item, desc: '1行目 & <記号>\n\n3行目 https://example.com/a?b=1&c=2 #タグ' },
+  files: {
+    play: '/api/file?id=1&kind=x&u=v1a',
+    videos: [
+      { label: '動画1 720x720', url: '/api/file?id=1&kind=x&u=v1a', group: 1, best: true },
+      { label: '動画1 540x540', url: '/api/file?id=1&kind=x&u=v1b', group: 1, best: false },
+      { label: '動画2 720x720', url: '/api/file?id=1&kind=x&u=v2a', group: 2, best: true },
+      { label: '動画2 540x540', url: '/api/file?id=1&kind=x&u=v2b', group: 2, best: false },
+      { label: 'GIF3 標準', url: '/api/file?id=1&kind=x&u=v3a', group: 3, best: true }
+    ],
+    photos: []
+  }
+};
+
+async function openManyVideos(page, failing = '') {
+  await page.addInitScript(() => {
+    window.__shared = [];
+    navigator.canShare = (data) => Array.isArray(data?.files) && data.files.length > 0;
+    navigator.share = async (data) => { window.__shared.push(data.files.map((f) => [f.name, f.size])); };
+  });
+  await page.route('**/api/resolve', (route) => route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify(manyVideosMock) }));
+  await page.route('**/api/file?*', (route) => {
+    const u = new URL(route.request().url()).searchParams.get('u');
+    if (u === failing) return route.fulfill({ status: 410, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'FILE_EXPIRED' } }) });
+    return route.fulfill({ status: 200, headers: { 'Content-Type': 'video/mp4', 'Content-Disposition': `attachment; filename="${u}.mp4"` }, body: Buffer.alloc(1000 + Number(u[1]), 1) });
+  });
+  await page.goto('/');
+  await page.locator('#video-url').fill('https://x.com/Eminem/status/943590594491772928');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#result')).toBeVisible();
+}
+
+for (const width of [320, 390, 1280]) {
+  test(`動画が複数の投稿は同じ保存ボタンを並べ、それぞれの動画を渡す(幅${width}px)`, async ({ page }) => {
+    test.skip(liveRun, 'ローカルだけ');
+    await page.setViewportSize({ width, height: 844 });
+    await openManyVideos(page);
+    const buttons = page.locator('#download-row .share-button');
+    await expect(buttons).toHaveText(['動画1を保存', '動画2を保存', 'GIF3を保存']);
+    for (const index of [1, 0, 2]) {
+      await expect(buttons.nth(index)).toBeEnabled();
+      await buttons.nth(index).click();
+    }
+    expect(await page.evaluate(() => window.__shared)).toEqual([[['v2a.mp4', 1002]], [['v1a.mp4', 1001]], [['v3a.mp4', 1003]]]);
+    await expect(page.locator('#more-row .save-link')).toHaveText(['動画1 540x540', '動画2 540x540']);
+    const look = await buttons.evaluateAll((nodes) => nodes.map((n) => {
+      const c = getComputedStyle(n);
+      return { color: c.backgroundColor, height: n.offsetHeight, top: n.offsetTop };
+    }));
+    expect(new Set(look.map((b) => b.color))).toEqual(new Set(['rgb(251, 106, 25)']));
+    expect(new Set(look.map((b) => b.height)).size).toBe(1);
+    if (width >= 390) expect(look[0].top).toBe(look[1].top);
+    const layout = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
+    expect(layout[0]).toBeLessThanOrEqual(layout[1]);
+  });
+}
+
+test('複数のうち1本だけ読み込めない時は、その場所だけ保存リンクに替わる', async ({ page }) => {
+  test.skip(liveRun, 'ローカルだけ');
+  await openManyVideos(page, 'v2a');
+  await expect(page.locator('#download-row > *')).toHaveText(['動画1を保存', '動画2を保存', 'GIF3を保存']);
+  await expect(page.locator('#download-row > .save-link')).toHaveText(['動画2を保存']);
+  await expect(page.locator('#download-row > .share-button')).toHaveCount(2);
+  await expect(page.locator('#status')).toContainText('動画2: ');
+});
+
+for (const denied of [false, true]) {
+  test(`「本文をコピー」で本文が丸ごと入る(${denied ? '許可なしの予備経路' : '通常'})`, async ({ page }) => {
+    test.skip(liveRun, 'ローカルだけ');
+    await page.addInitScript((deny) => {
+      window.__copied = null;
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (t) => { if (deny) throw new Error('denied'); window.__copied = t; } } });
+      document.execCommand = (name) => {
+        const el = document.activeElement;
+        window.__copied = name === 'copy' ? el.value.slice(el.selectionStart, el.selectionEnd) : null;
+        return true;
+      };
+    }, denied);
+    await openManyVideos(page);
+    const copy = page.locator('#copy-button');
+    await expect(copy).toHaveText('本文をコピー');
+    await copy.click();
+    await expect(copy).toHaveText('コピーした');
+    expect(await page.evaluate(() => window.__copied)).toBe(manyVideosMock.item.desc);
+    await expect(copy).toHaveText('本文をコピー');
+  });
+}
+
+test('本文が無い投稿ではコピーのボタンを出さない', async ({ page }) => {
+  test.skip(liveRun, 'ローカルだけ');
+  await page.route('**/api/resolve', (route) => route.fulfill({ status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ ...xMock, item: { ...xMock.item, desc: '' } }) }));
+  await page.goto('/');
+  await page.locator('#video-url').fill('https://x.com/Eminem/status/943590594491772928');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#result')).toBeVisible();
+  await expect(page.locator('#copy-button')).toBeHidden();
 });

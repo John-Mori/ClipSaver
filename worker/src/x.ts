@@ -79,6 +79,20 @@ export function syndicationToken(id: string): string {
   return ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
 }
 
+// 埋め込み用APIの本文は記号がHTML表記・リンクがt.coの短縮形なので、投稿の見た目どおりに戻す。
+function syndicationText(data: any): string {
+  let text = String(data.text || '');
+  const mediaLinks: string[] = [];
+  for (const m of [...(data.entities?.media || []), ...(data.mediaDetails || [])]) {
+    if (typeof m?.url === 'string' && m.url) mediaLinks.push(m.url);
+  }
+  for (const link of new Set(mediaLinks)) text = text.replaceAll(link, '');
+  for (const u of data.entities?.urls || []) {
+    if (u?.url && u?.expanded_url) text = text.replaceAll(String(u.url), () => String(u.expanded_url));
+  }
+  return text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&').trim();
+}
+
 export function parseSyndicationJson(data: any, id: string): XItem {
   if (!data || typeof data !== 'object') throw new TikTokParseError('PARSE_FAILED', 'Xの応答を解析できない');
   if (data.__typename === 'TweetTombstone') throw new TikTokParseError('X_RESTRICTED', 'Xが中身を出さない投稿(年齢制限・削除・非公開)');
@@ -98,7 +112,7 @@ export function parseSyndicationJson(data: any, id: string): XItem {
   return {
     id: String(data.id_str || id),
     author: { name: String(data.user?.name || ''), uniqueId: String(data.user?.screen_name || '') },
-    desc: String(data.text || '').replace(/\s*https:\/\/t\.co\/\w+\s*$/, ''),
+    desc: syndicationText(data),
     cover: media[0]?.thumb || '',
     media
   };
@@ -134,6 +148,20 @@ function logX(strategy: string, status: number, ok: boolean, count: number): voi
   console.log(JSON.stringify({ event: 'clipsaver-strategy', strategy, status, ok, media: count }));
 }
 
+// 長文の投稿は埋め込み用APIだと途中で切れるので、本文だけ公開APIの全文に差し替える。取れなければ元のまま。
+async function fullText(id: string, short: string): Promise<string> {
+  try {
+    const response = await fetch(`https://api.fxtwitter.com/i/status/${id}`, {
+      headers: { 'User-Agent': 'ClipSaver/1.0', 'Accept': 'application/json' }
+    });
+    if (!response.ok) return short;
+    const text = String(((await response.json()) as any)?.tweet?.text || '');
+    return text.length > short.length ? text : short;
+  } catch {
+    return short;
+  }
+}
+
 export async function resolveX(id: string, fallback: string | undefined): Promise<{ item: XItem; strategy: 'X-syndication' | 'X-fxtwitter' }> {
   let firstError: TikTokParseError | null = null;
   try {
@@ -147,7 +175,9 @@ export async function resolveX(id: string, fallback: string | undefined): Promis
     } else if (!response.ok) {
       firstError = new TikTokParseError('X_BLOCKED', `Xが取得を拒否した(status=${response.status})`);
     } else {
-      const item = parseSyndicationJson(JSON.parse(text), id);
+      const data = JSON.parse(text);
+      const item = parseSyndicationJson(data, id);
+      if (data.note_tweet && item.media.length && fallback === 'fxtwitter') item.desc = await fullText(id, item.desc);
       logX('X-syndication', response.status, item.media.length > 0, item.media.length);
       if (item.media.length) return { item, strategy: 'X-syndication' };
       firstError = new TikTokParseError('NO_MEDIA', 'この投稿には保存できる動画や画像が無い');
