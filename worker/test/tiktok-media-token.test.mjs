@@ -4,7 +4,7 @@ import test from 'node:test';
 
 registerHooks({
   resolve(specifier, context, next) {
-    return next(/^\.\/(parser|x|instagram)$/.test(specifier) ? `${specifier}.ts` : specifier, context);
+    return next(/^\.\/(parser|x|instagram|youtube)$/.test(specifier) ? `${specifier}.ts` : specifier, context);
   }
 });
 globalThis.caches = { default: { match: async () => undefined, put: async () => {} } };

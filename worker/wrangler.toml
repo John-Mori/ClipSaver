@@ -16,6 +16,16 @@ PUBLIC_API_FALLBACK = "tikdownloader"
 # Xの公式埋め込みAPIで中身が出ない投稿(年齢制限など)だけ、公開API(api.fxtwitter.com)を使う。外すなら "" にする。
 X_FALLBACK = "fxtwitter"
 
+# YouTubeだけは家のPCの取得係(local/yt_agent.mjs)に取ってもらう。その接続を持つ場所。
+# 合鍵は wrangler secret の RELAY_KEY、使う人に聞く合言葉は YT_PASSPHRASE(置かなければ聞かない)。
+[[durable_objects.bindings]]
+name = "YT_RELAY"
+class_name = "YouTubeRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["YouTubeRelay"]
+
 [[ratelimits]]
 name = "RESOLVE_LIMITER"
 namespace_id = "1001"

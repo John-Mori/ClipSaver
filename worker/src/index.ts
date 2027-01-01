@@ -17,12 +17,20 @@ import {
   resolveInstagram,
   resolveInstagramShare
 } from './instagram';
+import { isYouTubeHost, YT_ID_PATTERN, youtubeIdFromUrl, YouTubeRelay, type YouTubeInfo } from './youtube';
+
+export { YouTubeRelay };
 
 interface Env {
   ASSETS: Fetcher;
   PUBLIC_API_FALLBACK?: string;
   X_FALLBACK?: string;
   FILE_SIGNING_KEY?: string;
+  // 家のPCの取得係だけが知る合鍵。無ければYouTubeは使えない
+  RELAY_KEY?: string;
+  // YouTubeを使う人に聞く合言葉。無ければ聞かない
+  YT_PASSPHRASE?: string;
+  YT_RELAY?: DurableObjectNamespace;
   RESOLVE_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
@@ -97,8 +105,8 @@ function validateTikTokUrl(value: unknown): URL {
   return url;
 }
 
-// TikTok・X・Instagramを受け付ける入口。Xは投稿ID(/status/<数字>)、Instagramは投稿の符号か共有リンクが読めるURLだけ。
-function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind: 'x'; url: URL; id: string } | { kind: 'ig'; url: URL; code: string } {
+// TikTok・X・Instagram・YouTubeを受け付ける入口。Xは投稿ID(/status/<数字>)、Instagramは投稿の符号か共有リンクが読めるURLだけ。
+function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind: 'x'; url: URL; id: string } | { kind: 'ig'; url: URL; code: string } | { kind: 'yt'; url: URL; id: string } {
   if (typeof value === 'string' && value.length <= 2048) {
     let url: URL | null = null;
     try {
@@ -119,6 +127,13 @@ function validateInputUrl(value: unknown): { kind: 'tiktok'; url: URL } | { kind
         throw new TikTokParseError('INVALID_URL', 'Instagramは投稿かリールのURL(…/p/… か …/reel/…)を貼る');
       }
       return { kind: 'ig', url, code };
+    }
+    if (url && isYouTubeHost(url.hostname)) {
+      const id = youtubeIdFromUrl(url);
+      if (url.protocol !== 'https:' || url.username || url.password || !id) {
+        throw new TikTokParseError('INVALID_URL', 'YouTubeは動画かショートのURLを貼る');
+      }
+      return { kind: 'yt', url, id };
     }
   }
   return { kind: 'tiktok', url: validateTikTokUrl(value) };
@@ -445,7 +460,7 @@ async function fileLinks(item: ParsedItem, env: Env): Promise<Partial<Record<Med
   return files;
 }
 
-async function signedFileTarget(url: URL, env: Env, id: string, kind: MediaKind | 'x' | 'ig'): Promise<{ mediaUrl: string; author: string; mediaToken: string } | null> {
+async function signedFileTarget(url: URL, env: Env, id: string, kind: MediaKind | 'x' | 'ig' | 'yt'): Promise<{ mediaUrl: string; author: string; mediaToken: string } | null> {
   const u = url.searchParams.get('u');
   const a = url.searchParams.get('a') ?? '';
   const exp = url.searchParams.get('exp');
@@ -601,6 +616,7 @@ async function handleResolve(request: Request, env: Env): Promise<Response> {
   const target = validateInputUrl(body?.url);
   if (target.kind === 'x') return await handleResolveX(target.id, env);
   if (target.kind === 'ig') return await handleResolveInstagram(target.code || await resolveInstagramShare(target.url), env);
+  if (target.kind === 'yt') return await handleResolveYouTube(target.id, body?.pass, env);
   const input = target.url;
   const { item, finalUrl, strategy } = await resolveUrl(input, env);
   await putCachedItem(request, item);
@@ -623,7 +639,7 @@ function xVariantLabel(width: number, height: number, bitrate: number): string {
   return bitrate ? `${Math.round(bitrate / 1000)}kbps` : '標準';
 }
 
-async function signedLink(env: Env, kind: 'x' | 'ig', id: string, mediaUrl: string, stem: string, expires: number): Promise<string> {
+async function signedLink(env: Env, kind: 'x' | 'ig' | 'yt', id: string, mediaUrl: string, stem: string, expires: number): Promise<string> {
   const u = base64Url(new TextEncoder().encode(mediaUrl));
   const a = base64Url(new TextEncoder().encode(stem));
   const sig = await signPayload(env.FILE_SIGNING_KEY as string, `${id}|${kind}|${u}|${a}|${expires}`);
@@ -712,10 +728,77 @@ async function handleResolveInstagram(code: string, env: Env): Promise<Response>
   });
 }
 
+function youtubeRelay(env: Env): DurableObjectStub {
+  if (!env.YT_RELAY || !env.RELAY_KEY || !env.FILE_SIGNING_KEY) throw new TikTokParseError('YT_OFFLINE', 'YouTubeの取得係が用意されていない');
+  return env.YT_RELAY.get(env.YT_RELAY.idFromName('home'), { locationHint: 'apac' });
+}
+
+async function throwRelayError(response: Response): Promise<never> {
+  const { code } = await response.json() as { code?: string };
+  throw new TikTokParseError(code || 'YT_FAILED', 'YouTubeの動画を取得できない');
+}
+
+// 長さや内容の差が応答時間に出ないよう、署名どうしで比べる
+async function sameSecret(given: unknown, expected: string): Promise<boolean> {
+  if (typeof given !== 'string' || given.length > 300) return false;
+  return await signPayload(expected, given) === await signPayload(expected, expected);
+}
+
+async function handleResolveYouTube(id: string, pass: unknown, env: Env): Promise<Response> {
+  const relay = youtubeRelay(env);
+  if (env.YT_PASSPHRASE && !await sameSecret(pass, env.YT_PASSPHRASE)) {
+    throw new TikTokParseError('YT_PASS', pass ? '合言葉が違う' : '合言葉が要る');
+  }
+  const response = await relay.fetch(`https://relay.invalid/info?id=${id}`);
+  if (!response.ok) return await throwRelayError(response);
+  const info = await response.json() as YouTubeInfo;
+  const expires = Math.floor(Date.now() / 1000) + SIGNED_LINK_TTL_SECONDS;
+  return json({
+    ok: true,
+    strategy: 'YT-relay',
+    source: 'youtube',
+    item: {
+      id,
+      author: { name: info.author, uniqueId: info.channelId },
+      desc: [info.title, info.desc].filter(Boolean).join('\n\n'),
+      cover: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      sourceUrl: `https://www.youtube.com/watch?v=${id}`
+    },
+    files: { play: await signedLink(env, 'yt', id, id, 'youtube', expires) }
+  });
+}
+
+async function handleYouTubeFile(url: URL, env: Env): Promise<Response> {
+  const id = url.searchParams.get('id') || '';
+  if (!YT_ID_PATTERN.test(id)) return apiError('INVALID_URL', 'idが不正', 400);
+  const relay = youtubeRelay(env);
+  if (!await signedFileTarget(url, env, id, 'yt')) return apiError('INVALID_URL', '保存URLの署名が無い', 400);
+  const upstream = await relay.fetch(`https://relay.invalid/file?id=${id}`);
+  if (upstream.status === 202) return json({ ok: true, pending: true }, 202);
+  if (!upstream.ok) return await throwRelayError(upstream);
+  return new Response(upstream.body, {
+    headers: {
+      ...corsHeaders,
+      'Content-Type': 'video/mp4',
+      'Content-Length': upstream.headers.get('Content-Length') || '',
+      'Content-Disposition': `attachment; filename="youtube_${id}.mp4"`,
+      'Cache-Control': 'private, no-store'
+    }
+  });
+}
+
+// 取得係(家のPC)専用の口。合鍵が合わない相手には、口があることも教えない
+async function handleRelay(request: Request, env: Env): Promise<Response> {
+  const given = (request.headers.get('Authorization') || '').replace(/^Bearer /, '');
+  if (!env.YT_RELAY || !env.RELAY_KEY || !await sameSecret(given, env.RELAY_KEY)) return apiError('NOT_FOUND', 'APIが見つからない', 404);
+  return await youtubeRelay(env).fetch(request);
+}
+
 async function handleFile(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const id = url.searchParams.get('id') || '';
   const rawKind = url.searchParams.get('kind') || '';
+  if (rawKind === 'yt') return await handleYouTubeFile(url, env);
   if (rawKind === 'x' || rawKind === 'ig') return await handleSignedFile(request, url, env, rawKind);
   const kind = rawKind as MediaKind;
   if (!/^\d{10,21}$/.test(id) || !MEDIA_KINDS.has(kind)) {
@@ -822,6 +905,9 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
             : error.code === 'X_RESTRICTED' ? 403
             : error.code === 'IG_UNAVAILABLE' ? 404
             : error.code === 'NO_MEDIA' ? 404
+            : error.code === 'YT_UNAVAILABLE' ? 404
+            : error.code === 'YT_PASS' ? 403
+            : error.code === 'YT_OFFLINE' ? 503
             : 502;
       return apiError(error.code, error.message, status);
     }
@@ -832,6 +918,7 @@ async function handleApi(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/relay/')) return handleRelay(request, env);
     if (url.pathname.startsWith('/api/')) return handleApi(request, env);
     return env.ASSETS.fetch(request);
   }

@@ -74,6 +74,22 @@ TikTokがCloudflareの接続元を遮断した場合、`TIKTOK_BLOCKED`を返し
 - 画質はInstagramが1本にまとめて配っている版(最近のリールで720x1280)まで。1080pは映像と音声が別ファイルで、Workerでは合成できません。
 - 非公開・ログインが必要な投稿とストーリーズは未対応。見つからない投稿と非公開はInstagramの応答が同じなので、`IG_UNAVAILABLE`にまとめています。遮断された時は`IG_BLOCKED`です。
 
+### YouTubeの動画(2027-01-01 追加・Worker版のみ)
+
+`url`へ`https://www.youtube.com/shorts/<id>`・`/watch?v=<id>`・`/live/<id>`・`https://youtu.be/<id>`を渡すと、`source:"youtube"`で返します。
+
+- YouTubeはCloudflareからの接続をbot確認で止めるため、家のPCで動く取得係`local/yt_agent.mjs`がyt-dlpで取り、Worker(Durable Object`YouTubeRelay`)を通して端末へ流します。PCから外向きにつなぐだけで、家の回線に入口は作りません。動画はCloudflareに保存しません。
+- PCが止まっている間は`YT_OFFLINE`を返します。ほかのサイトには影響しません。
+- 取れるのは30分までの動画。H.264+AACのMP4、最高1080pで、大きい動画は画質を下げます。配信中・非公開・年齢制限は未対応です。
+- `/api/file?kind=yt`は、動画の用意が25秒で終わらない時に202を返します。画面は同じURLを聞き直します。
+- 取得係は1時間60回・同時2本まで。取った動画はPCの一時フォルダに30分だけ置きます。
+
+動かすには、Workerのsecretに`RELAY_KEY`(取得係の合鍵)と、要るなら`YT_PASSPHRASE`(使う人に聞く合言葉)を置きます。取得係には、同じ合鍵を書いたファイルをrepoの外から渡します。yt-dlp・ffmpeg・Node.js 24が必要です。
+
+```powershell
+node local/yt_agent.mjs https://<Workerの公開先> <合鍵ファイル>
+```
+
 ## 検査
 
 ```powershell

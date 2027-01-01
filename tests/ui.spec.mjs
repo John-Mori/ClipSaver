@@ -269,6 +269,84 @@ test('Instagramの見られない投稿は理由を出す', async ({ page }) => 
   await expect(page.locator('#status')).toContainText('非公開');
 });
 
+const ytMock = {
+  ok: true,
+  strategy: 'YT-relay',
+  source: 'youtube',
+  item: { ...mockResult.item, id: 'vojaldr9SAk', sourceUrl: 'https://www.youtube.com/watch?v=vojaldr9SAk' },
+  files: { play: '/api/file?id=vojaldr9SAk&kind=yt' }
+};
+
+test('YouTubeは初回だけ合言葉を聞き、用意ができるまで待って保存できる', async ({ page }, testInfo) => {
+  test.skip(liveRun, 'ローカルだけ');
+  const phone = testInfo.project.name === 'iphone-webkit';
+  await page.addInitScript((share) => {
+    window.__shared = [];
+    navigator.canShare = () => share;
+    navigator.share = async (data) => { window.__shared.push(data.files.map((f) => [f.name, f.size])); };
+  }, phone);
+  const sent = [];
+  await page.route('**/api/resolve', (route) => {
+    const body = route.request().postDataJSON();
+    sent.push(body.pass);
+    return body.pass === 'aikotoba'
+      ? route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(ytMock) })
+      : route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'YT_PASS', message: 'x' } }) });
+  });
+  let asked = 0;
+  await page.route('**/api/file?*', (route) => {
+    asked += 1;
+    return asked === 1
+      ? route.fulfill({ status: 202, contentType: 'application/json', body: '{"ok":true,"pending":true}' })
+      : route.fulfill({ status: 200, contentType: 'video/mp4', body: Buffer.alloc(2048) });
+  });
+  const get = async () => {
+    await page.locator('#video-url').fill('https://youtube.com/shorts/vojaldr9SAk');
+    await page.locator('#resolve-button').click();
+  };
+  await page.goto('/');
+  await expect(page.locator('#pass-row')).toBeHidden();
+  await get();
+  await expect(page.locator('#status')).toContainText('合言葉');
+  await page.locator('#pass-input').fill('chigau');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#status')).toContainText('通らなかった');
+  await page.locator('#pass-input').fill('aikotoba');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#pass-row')).toBeHidden();
+  if (phone) {
+    const save = page.getByRole('button', { name: '写真に保存' });
+    await expect(save).toBeEnabled();
+    await save.click();
+    expect(await page.evaluate(() => window.__shared)).toEqual([[['vojaldr9SAk.mp4', 2048]]]);
+  } else {
+    const save = page.locator('#download-row a.save-link');
+    await expect(save).toHaveText('動画を保存');
+    const [download] = await Promise.all([page.waitForEvent('download'), save.click()]);
+    expect(download.suggestedFilename()).toBe('vojaldr9SAk.mp4');
+  }
+  expect(asked).toBe(2);
+  await page.reload();
+  await get();
+  await expect(page.locator('#status')).toContainText('取得した');
+  expect(sent).toEqual([undefined, 'chigau', 'aikotoba', 'aikotoba']);
+});
+
+test('取得係のPCにつながらない時は、そのことを伝える', async ({ page }) => {
+  test.skip(liveRun, 'ローカルだけ');
+  await page.route('**/api/resolve', (route) => route.fulfill({
+    status: 503,
+    contentType: 'application/json',
+    body: JSON.stringify({ ok: false, error: { code: 'YT_OFFLINE', message: 'x' } })
+  }));
+  await page.goto('/');
+  await page.locator('#video-url').fill('https://youtu.be/vojaldr9SAk');
+  await page.locator('#resolve-button').click();
+  await expect(page.locator('#status')).toContainText('取得係のPCにつながらなかった');
+  const layout = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
+  expect(layout.sw).toBeLessThanOrEqual(layout.cw);
+});
+
 test('「消す」で欄の文字だけが消え、取得結果は残る', async ({ page }) => {
   test.skip(liveRun, '取得結果を偽物で差し替えるためローカルだけ');
   await page.route('**/api/resolve', (route) => route.fulfill({
