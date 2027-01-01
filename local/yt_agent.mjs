@@ -18,10 +18,13 @@ const MAX_SECONDS = 30 * 60;
 const MAX_RUNNING = 2;
 const MAX_PER_HOUR = 60;
 const KEEP_MS = 30 * 60_000;
-const PART = 32 * 1024 * 1024;
+const PART = 4 * 1024 * 1024;
+const PARALLEL = 6;
 // iPhoneの写真に入るのはH.264+AACのMP4。大きすぎる物は端末のメモリに載らないので画質を下げて選ぶ
 const FORMAT = ['[filesize<180M]', '[height<=720][filesize<350M]', '[height<=480]']
   .map((limit) => `bv*[vcodec^=avc1]${limit}+ba[ext=m4a]`).join('/') + '/b[ext=mp4][vcodec^=avc1]';
+// 直接の取得は時々403で断られる。その時は分割配信(HLS)の側から取り直す。大きさが事前に出ないので長さで画質を決める
+const retryFormat = (seconds) => `bv*[protocol^=m3u8][vcodec^=avc1][height<=${seconds <= 300 ? 1920 : seconds <= 900 ? 720 : 480}]+ba[ext=m4a]/${FORMAT}`;
 
 mkdirSync(CACHE, { recursive: true });
 const log = (...words) => console.log(new Date().toISOString(), ...words);
@@ -53,12 +56,18 @@ function ytdlp(args, timeoutMs) {
 
 // 情報→動画の順に同じidが来るので、動画の用意は情報を返した時点で始めておく
 const files = new Map();
-function prepare(id, infoFile) {
+function prepare(id, infoFile, seconds = MAX_SECONDS) {
   let entry = files.get(id);
   if (!entry) {
     const path = join(CACHE, `${id}.mp4`);
-    const source = infoFile ? ['--load-info-json', infoFile] : ['--match-filters', `!is_live & duration<=${MAX_SECONDS}`, `https://www.youtube.com/watch?v=${id}`];
-    entry = ytdlp(['-f', FORMAT, '-S', 'res:1080', '--merge-output-format', 'mp4', '--postprocessor-args', 'Merger:-movflags +faststart', '--force-overwrites', '-o', path, ...source], 10 * 60_000)
+    const page = ['--match-filters', `!is_live & duration<=${MAX_SECONDS}`, `https://www.youtube.com/watch?v=${id}`];
+    const get = (format, source) => ytdlp(['-f', format, '-S', 'res:1080', '-N', '4', '--merge-output-format', 'mp4', '--postprocessor-args', 'Merger:-movflags +faststart', '--force-overwrites', '-o', path, ...source], 10 * 60_000);
+    entry = get(FORMAT, infoFile ? ['--load-info-json', infoFile] : page)
+      .catch((error) => {
+        if (error.code !== 'YT_FAILED') throw error;
+        log('取り直す', id, error.message);
+        return get(retryFormat(seconds), page);
+      })
       .then(() => { statSync(path); return path; });
     files.set(id, entry);
     entry.catch(() => files.delete(id));
@@ -68,26 +77,39 @@ function prepare(id, infoFile) {
 
 async function info(id) {
   const infoFile = join(CACHE, `${id}.info.json`);
-  const out = await ytdlp(['--skip-download', '--no-simulate', '--ignore-no-formats-error', '--write-info-json', '-o', join(CACHE, id), '--print', '%(.{title,channel,uploader,uploader_id,description,duration,live_status})j', `https://www.youtube.com/watch?v=${id}`], 24_000);
+  const out = await ytdlp(['--skip-download', '--no-simulate', '--ignore-no-formats-error', '--write-info-json', '-o', join(CACHE, id), '--print', '%(.{title,channel,uploader,uploader_id,description,duration,live_status})j', `https://www.youtube.com/watch?v=${id}`], 45_000);
   const data = JSON.parse(out);
   if (data.live_status === 'is_live' || data.live_status === 'is_upcoming') throw fail('YT_LIVE');
   // 削除済み・非公開の動画は、長さが空のまま返ってくる
   if (!data.duration) throw fail('YT_UNAVAILABLE');
   if (data.duration > MAX_SECONDS) throw fail('YT_TOO_LONG');
-  prepare(id, infoFile).catch((error) => log('用意できず', id, error.code, error.message));
+  prepare(id, infoFile, data.duration).catch((error) => log('用意できず', id, error.code, error.message));
   return { title: data.title, author: data.channel || data.uploader, channelId: (data.uploader_id || '').replace(/^@/, ''), desc: data.description };
 }
 
+// 1本ずつ送ると往復の待ちで細くなるので、小さく分けて並べて送る。順番はWorkerの側で揃える
 async function upload(job, path) {
   const blob = await openAsBlob(path);
   const count = Math.ceil(blob.size / PART);
-  for (let seq = 0; seq < count; seq += 1) {
-    const query = new URLSearchParams({ job, seq, size: blob.size, last: seq === count - 1 ? 1 : 0 });
-    const response = await fetch(new URL(`/api/relay/part?${query}`, base), { method: 'POST', headers: auth, body: blob.slice(seq * PART, (seq + 1) * PART) });
-    if (response.status === 410) return false;
-    if (!response.ok) throw fail('YT_FAILED', `送信失敗(status=${response.status})`);
+  let next = 0;
+  let open = true;
+  async function lane() {
+    while (open && next < count) {
+      const seq = next;
+      next += 1;
+      const query = new URLSearchParams({ job, seq, size: blob.size, last: seq === count - 1 ? 1 : 0 });
+      const response = await fetch(new URL(`/api/relay/part?${query}`, base), { method: 'POST', headers: auth, body: blob.slice(seq * PART, (seq + 1) * PART) });
+      if (response.status === 410) open = false;
+      else if (!response.ok) throw fail('YT_FAILED', `送信失敗(status=${response.status})`);
+    }
   }
-  return true;
+  try {
+    await Promise.all(Array.from({ length: PARALLEL }, lane));
+  } catch (error) {
+    open = false;
+    throw error;
+  }
+  return open;
 }
 
 function sweep() {

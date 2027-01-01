@@ -6,8 +6,13 @@ import { TikTokParseError } from './parser';
 export const YT_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 const YT_HOSTS = new Set(['youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com', 'youtu.be']);
 const WAIT_MS = 25_000;
+// PCが混んでいる時は情報だけで20秒を超える(本番で24秒を実測)
+const INFO_WAIT_MS = 50_000;
 const STALL_MS = 60_000;
 const MAX_BYTES = 400 * 1024 * 1024;
+// 取得係の側のPART・PARALLELと揃える。並べて持つ分がDurable Objectのメモリ(128MB)に収まる大きさにする
+const PART_BYTES = 4 * 1024 * 1024;
+const MAX_AHEAD = 6;
 
 export interface YouTubeInfo {
   title: string;
@@ -47,9 +52,9 @@ interface InfoJob {
 interface FileJob {
   start(size: number): WritableStream<Uint8Array>;
   reject(error: Error): void;
-  writable?: WritableStream<Uint8Array>;
+  writer?: WritableStreamDefaultWriter<Uint8Array>;
   nextSeq: number;
-  size: number;
+  turns: Map<number, () => void>;
   stall?: ReturnType<typeof setTimeout>;
 }
 
@@ -102,7 +107,7 @@ export class YouTubeRelay {
     try {
       return await new Promise<YouTubeInfo>((resolve, reject) => {
         this.infoJobs.set(job, { resolve, reject });
-        timer = setTimeout(() => reject(new TikTokParseError('YT_OFFLINE' as never, '取得係から返事が無い')), WAIT_MS);
+        timer = setTimeout(() => reject(new TikTokParseError('YT_OFFLINE' as never, '取得係から返事が無い')), INFO_WAIT_MS);
         this.send({ t: 'info', job, id });
       });
     } finally {
@@ -119,7 +124,7 @@ export class YouTubeRelay {
       return await new Promise<Response>((resolve, reject) => {
         this.fileJobs.set(job, {
           nextSeq: 0,
-          size: 0,
+          turns: new Map(),
           reject,
           start: (size) => {
             const { readable, writable } = new FixedLengthStream(size);
@@ -128,55 +133,74 @@ export class YouTubeRelay {
           }
         });
         timer = setTimeout(() => {
-          this.fileJobs.delete(job);
+          this.drop(job);
           resolve(Response.json({ pending: true }, { status: 202 }));
         }, WAIT_MS);
         this.send({ t: 'file', job, id });
       });
     } catch (error) {
-      this.fileJobs.delete(job);
+      this.drop(job);
       throw error;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  // Cloudflareは1回に送れる大きさに上限があるため、動画は分けて順番に届く
+  // 1本ずつ順に受けると往復の待ちで細くなる(本番で毎秒0.5MB)。小さく分けた続きを並べて受け、順番どおりに端末へ書く
   private async part(request: Request, url: URL): Promise<Response> {
     const key = url.searchParams.get('job') || '';
     const seq = Number(url.searchParams.get('seq'));
     const size = Number(url.searchParams.get('size'));
     const job = this.fileJobs.get(key);
-    if (!job || !request.body) return new Response(null, { status: 410 });
-    if (seq !== job.nextSeq || !Number.isSafeInteger(size) || size <= 0 || size > MAX_BYTES || (job.size && job.size !== size)) {
+    if (!(Number(request.headers.get('Content-Length')) <= PART_BYTES)) return new Response(null, { status: 400 });
+    if (!job) {
+      // 読まずに断ると接続ごと切れて、取得係には通信の失敗に見える
+      await request.arrayBuffer().catch(() => undefined);
+      return new Response(null, { status: 410 });
+    }
+    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_BYTES || !Number.isInteger(seq) || seq < job.nextSeq || seq >= job.nextSeq + MAX_AHEAD || job.turns.has(seq)) {
       return new Response(null, { status: 400 });
     }
-    job.nextSeq += 1;
-    clearTimeout(job.stall);
     const last = url.searchParams.get('last') === '1';
     try {
-      if (!job.writable) {
-        job.size = size;
-        job.writable = job.start(size);
+      const turn = seq === job.nextSeq ? undefined : new Promise<void>((resolve) => job.turns.set(seq, resolve));
+      const data = new Uint8Array(await request.arrayBuffer());
+      await turn;
+      if (this.fileJobs.get(key) !== job) return new Response(null, { status: 410 });
+      clearTimeout(job.stall);
+      job.writer ??= job.start(size).getWriter();
+      await job.writer.write(data);
+      if (last) {
+        await job.writer.close();
+        this.drop(key);
+      } else {
+        job.nextSeq += 1;
+        job.stall = setTimeout(() => this.abort(key), STALL_MS);
+        job.turns.get(job.nextSeq)?.();
+        job.turns.delete(job.nextSeq);
       }
-      await request.body.pipeTo(job.writable, { preventClose: !last });
-      if (last) this.fileJobs.delete(key);
-      else job.stall = setTimeout(() => this.abort(key), STALL_MS);
       return new Response(null, { status: 204 });
     } catch {
       // 端末が途中で閉じた時など
-      this.fileJobs.delete(key);
+      this.abort(key);
       return new Response(null, { status: 410 });
     }
   }
 
-  // 続きが届かなくなった時は端末側も終わらせる。黙って待たせ続けない
-  private abort(key: string): void {
+  // 順番を待っている続きも起こして、やめたことを知らせる
+  private drop(key: string): void {
     const job = this.fileJobs.get(key);
-    if (!job?.writable) return;
+    if (!job) return;
     clearTimeout(job.stall);
     this.fileJobs.delete(key);
-    void job.writable.abort(new Error('relay stopped')).catch(() => undefined);
+    for (const wake of job.turns.values()) wake();
+  }
+
+  // 続きが届かなくなった時は端末側も終わらせる。黙って待たせ続けない
+  private abort(key: string): void {
+    const writer = this.fileJobs.get(key)?.writer;
+    this.drop(key);
+    void writer?.abort(new Error('relay stopped')).catch(() => undefined);
   }
 
   webSocketMessage(_socket: WebSocket, raw: string | ArrayBuffer): void {

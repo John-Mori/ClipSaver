@@ -730,7 +730,8 @@ async function handleResolveInstagram(code: string, env: Env): Promise<Response>
 
 function youtubeRelay(env: Env): DurableObjectStub {
   if (!env.YT_RELAY || !env.RELAY_KEY || !env.FILE_SIGNING_KEY) throw new TikTokParseError('YT_OFFLINE', 'YouTubeの取得係が用意されていない');
-  return env.YT_RELAY.get(env.YT_RELAY.idFromName('home'), { locationHint: 'apac' });
+  // workers.devへの接続は日本からでもロサンゼルスで受けられる(2027-01-01 実測)。中継もその隣に置き、太平洋の往復を増やさない
+  return env.YT_RELAY.get(env.YT_RELAY.idFromName('home-wnam'), { locationHint: 'wnam' });
 }
 
 async function throwRelayError(response: Response): Promise<never> {
